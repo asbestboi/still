@@ -63,6 +63,53 @@ Right-click any preset and choose **Export…**, or use **Share Presets → Expo
 still --render friend.stillpreset in.jpg out.jpg
 ```
 
+## Plugins
+
+Plugins add themes and preset packs. In **Settings → Plugins**, paste a link to a plugin's GitHub repository (`github.com/someone/plugin`, or just `someone/plugin`) and press **Install**, or use **Import Folder…** for one on disk. Each plugin can be switched off, updated from where it came from, or removed. Only one theme is on at a time.
+
+For example, [still-glass-theme](https://github.com/asbestboi/still-glass-theme) gives Still frosted, light-bending glass surfaces and a floating sidebar.
+
+Plugins are data, never code, so installing one is safe: Still reads the files the plugin lists and nothing else. They live in the `plugins` folder next to your settings.
+
+### Making a plugin
+
+A plugin is a folder or a GitHub repository with a `still-plugin.json` at the top:
+
+```json
+{
+  "id": "my-theme",
+  "name": "My Theme",
+  "version": "1.0.0",
+  "author": "you",
+  "description": "What it does",
+  "theme": "theme.json",
+  "presets": ["presets/looks.stillpreset"]
+}
+```
+
+`theme` and `presets` are both optional. Presets are ordinary `.stillpreset` files (export some from Still) and show up in the Presets tab. A theme is a JSON file; every field in it is optional:
+
+```json
+{
+  "material": "glass",
+  "sidebar": { "floating": true, "radius": 22 },
+  "card": "#FFFFFF0F",
+  "press": { "swell": 0.06, "bounce": 0.58 },
+  "surfaces": {
+    "hud":     { "tint": "#18181C", "tint_alpha": 0.34, "lift": 0.075, "rim": 0.75, "refract": 9, "bevel": 12, "shadow": 0.3 },
+    "control": { "tint": "#46464E", "tint_alpha": 0.42 },
+    "clear":   { "lift": 0.032, "rim": 0.62 },
+    "sidebar": { "tint_alpha": 0.58, "extend": 0.32 },
+    "sheet":   { "tint_alpha": 0.72 }
+  }
+}
+```
+
+- `material`: `glass` or `flat` (Still's own look).
+- `surfaces`: `hud` (bars and badges over the photo), `control` (buttons), `clear` (plain buttons, segmented controls), `sidebar` and `sheet` (Export, Settings). Each takes `tint` (a colour), `tint_alpha`, `lift` (light the glass adds), `rim` (its bright edge), `refract` and `bevel` (how far and how wide the edge bends what's behind, in points) and `shadow`. The sidebar's `extend` is how much of the photo shows through it.
+- `card`: the colour of the grouped cards in the sidebar (`#RRGGBBAA`).
+- `press`: how much controls swell when pressed, and how bouncy (lower is bouncier).
+
 ## Settings
 
 **Settings** (Ctrl+,) covers:

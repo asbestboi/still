@@ -6,14 +6,17 @@
 mod app;
 mod browse;
 mod denoise;
+mod glass;
 mod io;
 mod layers;
 mod magnet;
 mod masks;
 mod pipeline;
+mod plugins;
 mod retouch;
 mod search;
 mod text;
+mod theme;
 mod ui_kit;
 mod update;
 
