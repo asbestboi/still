@@ -130,6 +130,8 @@ pub fn setup_style(ctx: &egui::Context) {
         style.text_styles.insert(egui::TextStyle::Heading, font_semibold(17.0));
         style.animation_time = 0.18;
     });
+    // a theme plugin's touches on top
+    crate::glass::style(ctx);
 }
 
 // ---------------------------------------------------------------------------
@@ -431,10 +433,14 @@ pub fn slider_ex(
     // knob: grows on press (feedback on pointer down), springs back
     let grow = spring(&ctx, id.with("k"), if active { 1.0 } else { 0.0 }, 1.0, 0.25);
     let hover = resp.hovered() as i32 as f32;
-    let radius = 6.5 + grow * 2.0 + hover * 0.5;
     let c = pos2(b, track.center().y);
-    painter.circle_filled(c + vec2(0.0, 1.0), radius + 1.5, Color32::from_black_alpha(70));
-    painter.circle_filled(c, radius, if is_hidden { Color32::from_gray(150) } else { Color32::WHITE });
+    if crate::glass::on().is_some() {
+        crate::glass::slider_knob(ui, id, c, active, hover, is_hidden);
+    } else {
+        let radius = 6.5 + grow * 2.0 + hover * 0.5;
+        painter.circle_filled(c + vec2(0.0, 1.0), radius + 1.5, Color32::from_black_alpha(70));
+        painter.circle_filled(c, radius, if is_hidden { Color32::from_gray(150) } else { Color32::WHITE });
+    }
 
     if (resp.hovered() || active) && !eye_rect.is_some_and(|r| resp.hover_pos().is_some_and(|p| r.contains(p))) {
         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
@@ -529,6 +535,9 @@ pub fn found(ui: &Ui, rect: Rect, label: &str) {
 // ---------------------------------------------------------------------------
 
 pub fn segmented(ui: &mut Ui, id_salt: &str, selected: &mut usize, labels: &[&str]) -> bool {
+    if crate::glass::on().is_some() {
+        return crate::glass::segmented(ui, id_salt, selected, labels);
+    }
     let width = ui.available_width();
     let (rect, _) = ui.allocate_exact_size(vec2(width, 28.0), Sense::hover());
     let id = ui.scope_id().with(id_salt);
@@ -575,6 +584,9 @@ pub fn segmented(ui: &mut Ui, id_salt: &str, selected: &mut usize, labels: &[&st
 // ---------------------------------------------------------------------------
 
 pub fn switch(ui: &mut Ui, on: &mut bool) -> Response {
+    if crate::glass::on().is_some() {
+        return crate::glass::switch(ui, on);
+    }
     let (rect, mut resp) = ui.allocate_exact_size(vec2(38.0, 22.0), Sense::click());
     if resp.clicked() {
         *on = !*on;
@@ -625,6 +637,9 @@ pub enum Btn {
 }
 
 pub fn button(ui: &mut Ui, text: &str, kind: Btn, enabled: bool) -> Response {
+    if crate::glass::on().is_some() {
+        return crate::glass::button(ui, text, kind, enabled);
+    }
     let f = if kind == Btn::Primary { font_semibold(13.0) } else { font(13.0) };
     let galley = ui.painter().layout_no_wrap(text.to_string(), f, LABEL);
     let pad = if kind == Btn::Plain { 8.0 } else { 14.0 };
@@ -674,7 +689,7 @@ pub fn section(ui: &mut Ui, title: &str, modified: bool, add: impl FnOnce(&mut U
     }
 
     egui::Frame::NONE
-        .fill(CARD)
+        .fill(crate::glass::card())
         .corner_radius(CornerRadius::same(12))
         .inner_margin(egui::Margin { left: 12, right: 12, top: 4, bottom: 6 })
         .show(ui, |ui| {
@@ -746,6 +761,9 @@ pub fn stroke_rect(ui: &Ui, rect: Rect, r: u8, color: Color32) {
 
 /// A selectable rounded chip (aspect presets, mask types). Highlights on press.
 pub fn chip(ui: &mut Ui, size: egui::Vec2, label: &str, selected: bool) -> Response {
+    if crate::glass::on().is_some() {
+        return crate::glass::chip(ui, size, label, selected);
+    }
     let (r, resp) = ui.allocate_exact_size(size, Sense::click());
     found(ui, r, label);
     let pressed = resp.is_pointer_button_down_on();

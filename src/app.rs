@@ -48,11 +48,23 @@ enum Msg {
     UpdateProgress(f32),
     UpdateInstalled(Result<PathBuf, String>),
     FontImported(Result<String, String>),
+    /// A plugin was installed (its name) or couldn't be.
+    PluginInstalled(Result<String, String>),
     /// Photos browser: the folder to go through.
     BrowseDir(PathBuf),
     /// Photos browser: a photo's big view (if asked for) and thumbnail; no thumbnail when it couldn't be read.
     /// `kind` is what was asked for (see `LoadReq`); `size` the photo's own pixels.
     BrowseLoaded { path: PathBuf, kind: u8, view: Option<egui::ColorImage>, thumb: Option<egui::ColorImage>, hist: Option<Histogram>, size: [u32; 2] },
+}
+
+/// What the Plugins part of Settings asked for.
+enum PluginAction {
+    Install,
+    ImportFolder,
+    Toggle(usize, bool),
+    Update(usize),
+    Remove(usize),
+    Reveal,
 }
 
 /// Where an update stands, for the banner and Settings.
@@ -771,6 +783,11 @@ pub struct App {
 
     builtin: Vec<(String, Params)>,
     user_presets: Vec<(String, Params)>,
+    /// installed plugins, and the Settings field for a GitHub link
+    plugins: Vec<crate::plugins::Installed>,
+    plugin_link: String,
+    plugin_busy: bool,
+    plugin_status: Option<String>,
     thumbs: Vec<egui::TextureHandle>,
     thumbs_ver: u64,
     new_preset: String,
@@ -794,6 +811,8 @@ pub struct App {
 impl App {
     pub fn new(cc: &eframe::CreationContext<'_>, initial: Option<PathBuf>) -> Self {
         k::setup_fonts(&cc.egui_ctx);
+        let plugins = crate::plugins::list();
+        let from_plugins = crate::plugins::activate(&plugins);
         k::setup_style(&cc.egui_ctx);
         let (jobs, jobs_rx) = channel();
         let (tx, rx) = channel();
@@ -879,8 +898,12 @@ impl App {
             fonts: None,
             font_filter: String::new(),
             logo: None,
-            builtin: pipeline::builtin_presets(),
+            builtin: pipeline::builtin_presets().into_iter().chain(from_plugins.looks).collect(),
             user_presets: saved.presets,
+            plugins,
+            plugin_link: String::new(),
+            plugin_busy: false,
+            plugin_status: (!from_plugins.errors.is_empty()).then(|| from_plugins.errors.join("\n")),
             thumbs: Vec::new(),
             thumbs_ver: 0,
             new_preset: String::new(),
@@ -945,6 +968,90 @@ impl App {
 
     /// Push preferences into the parts of the app that read them globally.
     fn apply_prefs(&self) {}
+
+    // --- plugins -------------------------------------------------------------
+
+    /// Read the installed plugins again and use what the enabled ones offer.
+    fn reload_plugins(&mut self, ctx: &egui::Context) {
+        self.plugins = crate::plugins::list();
+        let loaded = crate::plugins::activate(&self.plugins);
+        self.builtin = pipeline::builtin_presets().into_iter().chain(loaded.looks).collect();
+        self.plugin_status = (!loaded.errors.is_empty()).then(|| loaded.errors.join("\n"));
+        k::setup_style(ctx);
+        self.request_thumbs();
+    }
+
+    fn plugin_action(&mut self, a: PluginAction, ctx: &egui::Context) {
+        let done = |r: Result<(), String>, me: &mut Self, ok: String| {
+            me.reload_plugins(ctx);
+            me.plugin_status = Some(match r {
+                Ok(()) => ok,
+                Err(e) => format!("That didn't work: {e}"),
+            });
+        };
+        match a {
+            PluginAction::Install => {
+                let link = self.plugin_link.trim().to_string();
+                self.install_plugin_from(link, ctx);
+            }
+            PluginAction::Update(i) => {
+                if let Some(src) = self.plugins.get(i).and_then(|p| p.source.clone()) {
+                    self.install_plugin_from(src, ctx);
+                }
+            }
+            PluginAction::Toggle(i, on) => {
+                if let Some(p) = self.plugins.get(i).cloned() {
+                    let r = crate::plugins::set_enabled(&p, on, &self.plugins);
+                    let what = if on { "on" } else { "off" };
+                    done(r, self, format!("{} is {what}.", p.manifest.name));
+                }
+            }
+            PluginAction::Remove(i) => {
+                if let Some(p) = self.plugins.get(i).cloned() {
+                    let r = crate::plugins::remove(&p);
+                    done(r, self, format!("Removed {}.", p.manifest.name));
+                }
+            }
+            PluginAction::ImportFolder => {
+                if self.dialog_open {
+                    return;
+                }
+                self.dialog_open = true;
+                self.plugin_busy = true;
+                let (tx, ctx) = (self.tx.clone(), ctx.clone());
+                std::thread::spawn(move || {
+                    let picked = rfd::FileDialog::new().set_title("Import a Plugin Folder").pick_folder();
+                    let r = match picked {
+                        Some(dir) => crate::plugins::install_folder(&dir),
+                        // cancelled: nothing to say
+                        None => Err(String::new()),
+                    };
+                    let _ = tx.send(Msg::DialogClosed);
+                    let _ = tx.send(Msg::PluginInstalled(r));
+                    ctx.request_repaint();
+                });
+            }
+            PluginAction::Reveal => {
+                let dir = crate::plugins::dir();
+                let _ = std::fs::create_dir_all(&dir);
+                io::reveal(&dir);
+            }
+        }
+    }
+
+    fn install_plugin_from(&mut self, link: String, ctx: &egui::Context) {
+        if self.plugin_busy {
+            return;
+        }
+        self.plugin_busy = true;
+        self.plugin_status = Some("Installing…".into());
+        let (tx, ctx) = (self.tx.clone(), ctx.clone());
+        std::thread::spawn(move || {
+            let r = crate::plugins::install_github(&link);
+            let _ = tx.send(Msg::PluginInstalled(r));
+            ctx.request_repaint();
+        });
+    }
 
     // --- updates -------------------------------------------------------------
 
@@ -1505,6 +1612,20 @@ impl App {
                     };
                     self.update_hidden = false;
                 }
+                Msg::PluginInstalled(r) => {
+                    self.plugin_busy = false;
+                    match r {
+                        Ok(name) => {
+                            self.plugin_link.clear();
+                            self.reload_plugins(ctx);
+                            if self.plugin_status.is_none() {
+                                self.plugin_status = Some(format!("Installed {name}."));
+                            }
+                        }
+                        Err(e) if e.is_empty() => self.plugin_status = None,
+                        Err(e) => self.plugin_status = Some(format!("Couldn't install the plugin: {e}")),
+                    }
+                }
                 Msg::FontImported(r) => {
                     self.dialog_open = false;
                     match r {
@@ -1893,7 +2014,8 @@ impl App {
 
 impl eframe::App for App {
     fn clear_color(&self, _v: &egui::Visuals) -> [f32; 4] {
-        let c = k::WINDOW;
+        // with a floating sidebar the canvas colour runs under everything
+        let c = if crate::glass::on().is_some_and(|t| t.floating_sidebar) { CANVAS_COLORS[self.prefs.canvas.min(2)] } else { k::WINDOW };
         [c.r() as f32 / 255.0, c.g() as f32 / 255.0, c.b() as f32 / 255.0, 1.0]
     }
 
@@ -1915,17 +2037,27 @@ impl eframe::App for App {
             self.renaming = None;
         }
 
+        let floating = crate::glass::on().is_some_and(|t| t.floating_sidebar);
+        let behind = CANVAS_COLORS[self.prefs.canvas.min(2)];
         egui::Panel::top("toolbar")
             .exact_size(52.0)
-            .frame(egui::Frame::NONE.fill(k::WINDOW).inner_margin(egui::Margin::symmetric(14, 0)))
+            .frame(egui::Frame::NONE.fill(if floating { behind } else { k::WINDOW }).inner_margin(egui::Margin::symmetric(14, 0)))
             .show(ui, |ui| self.toolbar(ui));
 
         let photos = self.photos;
         egui::Panel::right("sidebar")
-            .exact_size(320.0)
+            .exact_size(if floating { 334.0 } else { 320.0 })
             .resizable(false)
-            .frame(egui::Frame::NONE.fill(k::SIDEBAR).inner_margin(egui::Margin { left: 14, right: 14, top: 14, bottom: 0 }))
-            .show(ui, |ui| if photos { self.photos_sidebar(ui) } else { self.sidebar(ui) });
+            .frame(if floating {
+                // a sheet of glass inset from the window, drawn by the theme
+                egui::Frame::NONE.fill(behind).inner_margin(egui::Margin { left: 21, right: 21, top: 14, bottom: 14 })
+            } else {
+                egui::Frame::NONE.fill(k::SIDEBAR).inner_margin(egui::Margin { left: 14, right: 14, top: 14, bottom: 0 })
+            })
+            .show(ui, |ui| {
+                crate::glass::sidebar_backdrop(ui);
+                if photos { self.photos_sidebar(ui) } else { self.sidebar(ui) }
+            });
 
         let canvas_bg = CANVAS_COLORS[self.prefs.canvas.min(2)];
         egui::CentralPanel::default()
@@ -1935,6 +2067,7 @@ impl eframe::App for App {
         self.export_sheet(&ctx);
         self.settings_sheet(&ctx);
 
+        crate::glass::end_frame(&ctx);
         self.commit_history(&ctx);
         self.send_preview(&ctx);
     }
@@ -2961,6 +3094,9 @@ impl App {
         let img_rect = Rect::from_center_size(rect.center() + vec2(px, py), size);
         painter.image(tex_id, img_rect, Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), Color32::WHITE);
         self.last_img_rect = img_rect;
+        if crate::glass::on().is_some() {
+            crate::glass::set_backdrop(&ctx, self.last_image.as_ref(), img_rect, rect, CANVAS_COLORS[self.prefs.canvas.min(2)]);
+        }
         // like Paint: a grid between the real pixels once they're big
         let true_px = if compare || self.tex.is_none() { self.orig_true_px } else { self.tex_true_px };
         if self.prefs.pixel_view && self.prefs.pixel_grid && true_px {
@@ -3027,7 +3163,9 @@ impl App {
 
         if compare {
             let r = Rect::from_center_size(pos2(rect.center().x, rect.top() + 26.0), vec2(80.0, 24.0));
-            painter.rect_filled(r, CornerRadius::same(12), Color32::from_black_alpha(170));
+            if !crate::glass::surface(&painter, r, 12.0, crate::glass::Surface::Hud, 1.0) {
+                painter.rect_filled(r, CornerRadius::same(12), Color32::from_black_alpha(170));
+            }
             painter.text(r.center(), Align2::CENTER_CENTER, "Original", k::font_semibold(12.0), k::LABEL);
         }
 
@@ -3169,7 +3307,9 @@ impl App {
             let g = painter.layout_no_wrap(label, k::font_mono(11.0), k::LABEL);
             let pos = c + vec2(0.0, -22.0);
             let bg = Rect::from_center_size(pos, g.size() + vec2(14.0, 6.0));
-            painter.rect_filled(bg, CornerRadius::same(9), Color32::from_black_alpha(170));
+            if !crate::glass::surface(&painter, bg, 9.0, crate::glass::Surface::Hud, 1.0) {
+                painter.rect_filled(bg, CornerRadius::same(9), Color32::from_black_alpha(170));
+            }
             painter.galley(bg.center() - g.size() / 2.0, g, k::LABEL);
         }
 
@@ -3183,7 +3323,9 @@ impl App {
                 let pos = pos2(r.center().x, (r.top() - 16.0).max(img.top() + 14.0));
                 let g = painter.layout_no_wrap(label, k::font_mono(11.5), k::LABEL);
                 let bg = Rect::from_center_size(pos, g.size() + vec2(16.0, 6.0));
-                painter.rect_filled(bg, CornerRadius::same(10), Color32::from_black_alpha(170));
+                if !crate::glass::surface(&painter, bg, 10.0, crate::glass::Surface::Hud, 1.0) {
+                    painter.rect_filled(bg, CornerRadius::same(10), Color32::from_black_alpha(170));
+                }
                 painter.galley(bg.center() - g.size() / 2.0, g, k::LABEL);
             }
         }
@@ -3588,9 +3730,11 @@ impl App {
         let hud = Rect::from_center_size(pos2(rect.center().x, rect.bottom() - 34.0), vec2(w, 36.0));
         let painter = ui.painter_at(rect);
         // translucent material with a bright top edge
-        painter.rect_filled(hud.translate(vec2(0.0, 4.0)).expand(2.0), CornerRadius::same(20), Color32::from_black_alpha(60));
-        painter.rect_filled(hud, CornerRadius::same(18), Color32::from_rgba_unmultiplied(38, 38, 42, 225));
-        k::stroke_rect(ui, hud, 18, Color32::from_white_alpha(16));
+        if !crate::glass::surface(&painter, hud, 18.0, crate::glass::Surface::Hud, 1.0) {
+            painter.rect_filled(hud.translate(vec2(0.0, 4.0)).expand(2.0), CornerRadius::same(20), Color32::from_black_alpha(60));
+            painter.rect_filled(hud, CornerRadius::same(18), Color32::from_rgba_unmultiplied(38, 38, 42, 225));
+            k::stroke_rect(ui, hud, 18, Color32::from_white_alpha(16));
+        }
 
         let third = w / 3.0;
         // 1. Compare (press and hold)
@@ -3636,8 +3780,10 @@ impl App {
         let w = 340.0;
         let bar = Rect::from_center_size(pos2(rect.center().x, rect.bottom() - 80.0), vec2(w, 34.0));
         let painter = ui.painter_at(rect);
-        painter.rect_filled(bar, CornerRadius::same(17), Color32::from_rgba_unmultiplied(38, 38, 42, 225));
-        k::stroke_rect(ui, bar, 17, Color32::from_white_alpha(16));
+        if !crate::glass::surface(&painter, bar, 17.0, crate::glass::Surface::Hud, 1.0) {
+            painter.rect_filled(bar, CornerRadius::same(17), Color32::from_rgba_unmultiplied(38, 38, 42, 225));
+            k::stroke_rect(ui, bar, 17, Color32::from_white_alpha(16));
+        }
         let btn = |ui: &mut Ui, r: Rect, id: &str, label: &str, tip: &str| {
             let resp = ui.interact(r, Id::unique(id), Sense::click());
             let col = if resp.is_pointer_button_down_on() { k::LABEL3 } else if resp.hovered() { k::LABEL } else { k::LABEL2 };
@@ -3692,9 +3838,11 @@ impl App {
         let w = 330.0;
         let card = Rect::from_min_size(pos2(rect.left() + 16.0, rect.top() + 16.0), vec2(w, 92.0));
         let painter = ui.painter_at(rect);
-        painter.rect_filled(card.translate(vec2(0.0, 4.0)).expand(2.0), CornerRadius::same(16), Color32::from_black_alpha(60));
-        painter.rect_filled(card, CornerRadius::same(14), Color32::from_rgba_unmultiplied(44, 44, 48, 240));
-        k::stroke_rect(ui, card, 14, Color32::from_white_alpha(18));
+        if !crate::glass::surface(&painter, card, 20.0, crate::glass::Surface::Card, 1.0) {
+            painter.rect_filled(card.translate(vec2(0.0, 4.0)).expand(2.0), CornerRadius::same(16), Color32::from_black_alpha(60));
+            painter.rect_filled(card, CornerRadius::same(14), Color32::from_rgba_unmultiplied(44, 44, 48, 240));
+            k::stroke_rect(ui, card, 14, Color32::from_white_alpha(18));
+        }
         painter.text(card.min + vec2(16.0, 20.0), Align2::LEFT_CENTER, title, k::font_semibold(13.0), k::LABEL);
         painter.text(card.min + vec2(16.0, 40.0), Align2::LEFT_CENTER, detail, k::font(12.0), k::LABEL2);
         let row = Rect::from_min_max(pos2(card.left() + 12.0, card.bottom() - 38.0), pos2(card.right() - 12.0, card.bottom() - 8.0));
@@ -3768,8 +3916,10 @@ impl App {
         let y = if self.doc.as_ref().is_some_and(|d| d.anim.is_some()) { 124.0 } else { 82.0 };
         let pill = Rect::from_center_size(pos2(rect.center().x, rect.bottom() - y), vec2(w, 30.0));
         let painter = ui.painter_at(rect);
-        painter.rect_filled(pill, CornerRadius::same(15), Color32::from_rgba_unmultiplied(38, 38, 42, 225));
-        k::stroke_rect(ui, pill, 15, k::ACCENT.gamma_multiply(0.45));
+        if !crate::glass::surface(&painter, pill, 15.0, crate::glass::Surface::Hud, 1.0) {
+            painter.rect_filled(pill, CornerRadius::same(15), Color32::from_rgba_unmultiplied(38, 38, 42, 225));
+            k::stroke_rect(ui, pill, 15, k::ACCENT.gamma_multiply(0.45));
+        }
         painter.galley(pos2(pill.left() + 14.0, pill.center().y - g.size().y / 2.0), g, k::LABEL);
         let lr = Rect::from_min_max(pos2(pill.right() - link.size().x - 18.0, pill.top()), pill.max);
         let resp = ui.interact(lr, Id::unique("hidden_show_all"), Sense::click());
@@ -3922,7 +4072,9 @@ impl App {
         let r = Rect::from_center_size(center, size);
         let painter = ui.painter_at(rect);
         let a = (t * 255.0) as u8;
-        painter.rect_filled(r, CornerRadius::same(19), Color32::from_rgba_unmultiplied(44, 44, 48, (235.0 * t) as u8));
+        if !crate::glass::surface(&painter, r, 19.0, crate::glass::Surface::Hud, t) {
+            painter.rect_filled(r, CornerRadius::same(19), Color32::from_rgba_unmultiplied(44, 44, 48, (235.0 * t) as u8));
+        }
         painter.galley(pos2(r.left() + 18.0, r.center().y - galley.size().y / 2.0), galley, Color32::from_white_alpha(a));
         if let Some(d) = dir {
             let lr = Rect::from_min_max(pos2(r.right() - extra - 6.0, r.top()), r.max);
@@ -4401,11 +4553,8 @@ impl App {
                             let f = ta / ra;
                             Rect::from_min_max(pos2(0.0, (1.0 - f) / 2.0), pos2(1.0, (1.0 + f) / 2.0))
                         };
-                        let mut mesh = egui::Mesh::with_texture(t.id());
-                        mesh.add_rect_with_uv(img_r, uv, Color32::WHITE);
-                        // rounded clip: draw image, then mask corners with the sidebar colour
-                        painter.add(egui::Shape::mesh(mesh));
-                        mask_corners(painter, img_r, 10.0, k::SIDEBAR);
+                        // a rounded mesh, so the corners show whatever is behind the sidebar
+                        painter.add(crate::glass::rounded_image(t.id(), img_r, uv, 10.0));
                     }
                     let selected = self.params == self.params.with_look_from(look);
                     if selected {
@@ -5276,7 +5425,9 @@ impl App {
             let g = painter.layout_no_wrap(label, k::font_mono(11.5), k::LABEL);
             let pos = pos2(img.center().x, img.top() + 18.0);
             let bg = Rect::from_center_size(pos, g.size() + vec2(16.0, 6.0));
-            painter.rect_filled(bg, CornerRadius::same(10), Color32::from_black_alpha(170));
+            if !crate::glass::surface(&painter, bg, 10.0, crate::glass::Surface::Hud, 1.0) {
+                painter.rect_filled(bg, CornerRadius::same(10), Color32::from_black_alpha(170));
+            }
             painter.galley(bg.center() - g.size() / 2.0, g, k::LABEL);
         }
     }
@@ -5363,7 +5514,7 @@ impl App {
         }
         // where each row sits, for dragging: (rect, layer, group the row belongs to, top member if a header)
         let mut rows: Vec<(Rect, Option<usize>, u32, Option<usize>)> = Vec::new();
-        egui::Frame::NONE.fill(k::CARD).corner_radius(CornerRadius::same(12)).inner_margin(egui::Margin::same(4)).show(ui, |ui| {
+        egui::Frame::NONE.fill(crate::glass::card()).corner_radius(CornerRadius::same(12)).inner_margin(egui::Margin::same(4)).show(ui, |ui| {
             ui.spacing_mut().item_spacing.y = 2.0;
             for e in &entries {
                 match *e {
@@ -5904,7 +6055,7 @@ impl App {
         let mut renamed = None;
         let sel = self.selected_mask();
         let n = self.params.masks.len();
-        egui::Frame::NONE.fill(k::CARD).corner_radius(CornerRadius::same(12)).inner_margin(egui::Margin::same(4)).show(ui, |ui| {
+        egui::Frame::NONE.fill(crate::glass::card()).corner_radius(CornerRadius::same(12)).inner_margin(egui::Margin::same(4)).show(ui, |ui| {
             ui.spacing_mut().item_spacing.y = 2.0;
             for (i, m) in self.params.masks.iter().enumerate() {
                 let (r, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 34.0), Sense::click());
@@ -6417,35 +6568,6 @@ impl App {
     }
 }
 
-/// Paints the outside of a rounded rectangle's corners, giving a clean
-/// rounded clip for textured meshes.
-fn mask_corners(painter: &egui::Painter, r: Rect, rad: f32, bg: Color32) {
-    let steps = 8;
-    for (corner, dir) in [
-        (r.left_top(), vec2(1.0, 1.0)),
-        (r.right_top(), vec2(-1.0, 1.0)),
-        (r.left_bottom(), vec2(1.0, -1.0)),
-        (r.right_bottom(), vec2(-1.0, -1.0)),
-    ] {
-        let center = corner + dir * rad;
-        let mut pts = vec![corner];
-        for i in 0..=steps {
-            let a = i as f32 / steps as f32 * std::f32::consts::FRAC_PI_2;
-            let p = center + vec2(-dir.x * a.cos(), -dir.y * a.sin()) * rad;
-            pts.push(p);
-        }
-        // fan triangles from the corner point
-        let mut mesh = egui::Mesh::default();
-        for p in &pts {
-            mesh.colored_vertex(*p, bg);
-        }
-        for i in 1..pts.len() as u32 - 1 {
-            mesh.add_triangle(0, i, i + 1);
-        }
-        painter.add(egui::Shape::mesh(mesh));
-    }
-}
-
 fn hue_strip(ui: &mut Ui) {
     let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 6.0), Sense::hover());
     let r = Rect::from_min_max(pos2(rect.left() + 2.0, rect.top()), pos2(rect.right() - 2.0, rect.bottom()));
@@ -6517,7 +6639,7 @@ impl App {
             .show(ctx, |ui| {
                 ui.multiply_opacity(t);
                 egui::Frame::NONE
-                    .fill(Color32::from_rgb(34, 34, 37))
+                    .fill(crate::glass::area_backdrop(ui, 16.0, Color32::from_rgb(34, 34, 37)))
                     .corner_radius(CornerRadius::same(16))
                     .stroke(Stroke::new(1.0, Color32::from_white_alpha(18)))
                     .shadow(egui::Shadow { offset: [0, 18], blur: 50, spread: 0, color: Color32::from_black_alpha(140) })
@@ -6703,7 +6825,7 @@ impl App {
         }
         let mut picked = enter.then(|| hits[0]);
         ui.add_space(4.0);
-        egui::Frame::NONE.fill(k::CARD).corner_radius(CornerRadius::same(12)).inner_margin(egui::Margin::same(4)).show(ui, |ui| {
+        egui::Frame::NONE.fill(crate::glass::card()).corner_radius(CornerRadius::same(12)).inner_margin(egui::Margin::same(4)).show(ui, |ui| {
             ui.spacing_mut().item_spacing.y = 2.0;
             for (n, place) in hits.iter().take(7).enumerate() {
                 let (r, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 32.0), Sense::click());
@@ -6816,6 +6938,7 @@ impl App {
         let mut check_now = false;
         let mut show_update: Option<crate::update::Release> = None;
         let mut goto = None;
+        let mut plugin_action = None;
         let max_h = (screen.height() - 90.0).max(300.0);
 
         egui::Area::new(Id::unique("settings_sheet"))
@@ -6824,7 +6947,7 @@ impl App {
             .show(ctx, |ui| {
                 ui.multiply_opacity(t);
                 egui::Frame::NONE
-                    .fill(Color32::from_rgb(34, 34, 37))
+                    .fill(crate::glass::area_backdrop(ui, 16.0, Color32::from_rgb(34, 34, 37)))
                     .corner_radius(CornerRadius::same(16))
                     .stroke(Stroke::new(1.0, Color32::from_white_alpha(18)))
                     .shadow(egui::Shadow { offset: [0, 18], blur: 50, spread: 0, color: Color32::from_black_alpha(140) })
@@ -6892,6 +7015,59 @@ impl App {
                                 k::caption(ui, "Off (default): Still runs through XWayland, so you can drag photos onto the window. On: native Wayland, but drag and drop won't work. Applies after a restart.");
                                 ui.add_space(12.0);
                             }
+
+                            group(ui, "Plugins");
+                            k::caption(ui, "Themes and preset packs made by anyone. Paste a link to a plugin's GitHub repository, or import a folder that has a still-plugin.json.");
+                            ui.horizontal(|ui| {
+                                let w = (ui.available_width() - 96.0).max(80.0);
+                                let field = ui.add_sized([w, 28.0], egui::TextEdit::singleline(&mut self.plugin_link).hint_text("github.com/someone/still-plugin"));
+                                let ready = !self.plugin_busy && !self.plugin_link.trim().is_empty();
+                                let go = field.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                                if (k::button(ui, if self.plugin_busy { "Installing…" } else { "Install" }, Btn::Primary, ready).clicked() || go) && ready {
+                                    plugin_action = Some(PluginAction::Install);
+                                }
+                            });
+                            for (i, p) in self.plugins.iter().enumerate() {
+                                let m = &p.manifest;
+                                let mut on = p.enabled;
+                                let kind = if p.has_theme() { "Theme" } else { "Presets" };
+                                if k::switch_row(ui, &format!("{} · {kind}", m.name), &mut on).changed() {
+                                    plugin_action = Some(PluginAction::Toggle(i, on));
+                                }
+                                let mut about = Vec::new();
+                                if !m.version.is_empty() {
+                                    about.push(format!("Version {}", m.version));
+                                }
+                                if !m.author.is_empty() {
+                                    about.push(format!("by {}", m.author));
+                                }
+                                if !m.description.is_empty() {
+                                    about.push(m.description.clone());
+                                }
+                                if !about.is_empty() {
+                                    k::caption(ui, &about.join(" · "));
+                                }
+                                ui.horizontal(|ui| {
+                                    if p.source.is_some() && k::button(ui, "Update", Btn::Plain, !self.plugin_busy).on_hover_text(p.source.clone().unwrap_or_default()).clicked() {
+                                        plugin_action = Some(PluginAction::Update(i));
+                                    }
+                                    if k::button(ui, "Remove", Btn::Plain, true).clicked() {
+                                        plugin_action = Some(PluginAction::Remove(i));
+                                    }
+                                });
+                            }
+                            ui.horizontal(|ui| {
+                                if k::button(ui, "Import Folder…", Btn::Secondary, !self.plugin_busy).clicked() {
+                                    plugin_action = Some(PluginAction::ImportFolder);
+                                }
+                                if k::button(ui, "Show Plugins Folder", Btn::Plain, true).clicked() {
+                                    plugin_action = Some(PluginAction::Reveal);
+                                }
+                            });
+                            if let Some(s) = &self.plugin_status {
+                                k::caption(ui, s);
+                            }
+                            ui.add_space(12.0);
 
                             group(ui, "Presets");
                             ui.horizontal(|ui| {
@@ -6964,6 +7140,9 @@ impl App {
         }
         if check_now {
             self.check_updates(ctx, true);
+        }
+        if let Some(a) = plugin_action {
+            self.plugin_action(a, ctx);
         }
         if show_update.is_some() {
             self.update_hidden = false;
