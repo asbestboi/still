@@ -51,7 +51,8 @@ enum Msg {
     /// Photos browser: the folder to go through.
     BrowseDir(PathBuf),
     /// Photos browser: a photo's big view (if asked for) and thumbnail; no thumbnail when it couldn't be read.
-    BrowseLoaded { path: PathBuf, view: Option<egui::ColorImage>, thumb: Option<egui::ColorImage> },
+    /// `kind` is what was asked for (see `LoadReq`); `size` the photo's own pixels.
+    BrowseLoaded { path: PathBuf, kind: u8, view: Option<egui::ColorImage>, thumb: Option<egui::ColorImage>, hist: Option<Histogram>, size: [u32; 2] },
 }
 
 /// Where an update stands, for the banner and Settings.
@@ -203,6 +204,11 @@ fn spawn_worker(ctx: egui::Context, jobs: Receiver<Job>, out: Sender<Msg>) {
 
 /// Long edge of the big picture in the Photos browser.
 const BROWSE_VIEW_EDGE: u32 = 2000;
+/// Long edge of the zoomed-in picture: every pixel of nearly any photo,
+/// within what a GPU texture can hold.
+const BROWSE_FULL_EDGE: u32 = 8192;
+/// How far the Photos browser zooms in, in screen points per photo pixel.
+const BROWSE_MAX_PX: f32 = 8.0;
 /// Long edge of a filmstrip thumbnail.
 const BROWSE_THUMB_EDGE: u32 = 240;
 /// How many photos either side of the current one keep their big picture.
@@ -210,8 +216,9 @@ const BROWSE_KEEP: usize = 2;
 /// The colour of a marked photo's badge.
 const MARK_COLOR: Color32 = Color32::from_rgb(255, 204, 0);
 
-/// A photo to load for the browser, and whether it needs the big picture.
-type LoadReq = (PathBuf, bool);
+/// A photo to load for the browser, and what for: 0 its thumbnail, 1 the big
+/// picture, 2 every pixel (zoomed in).
+type LoadReq = (PathBuf, u8);
 
 /// What the browser wants loaded, most wanted first, and what's being loaded now.
 #[derive(Default)]
@@ -241,12 +248,20 @@ fn spawn_browse_loaders(ctx: egui::Context, queue: SharedQueue, out: Sender<Msg>
                     }
                 };
                 let rgb = |i: image::RgbImage| egui::ColorImage::from_rgb([i.width() as usize, i.height() as usize], i.as_raw());
-                let (view, thumb) = match browse::load(&req.0, req.1.then_some(BROWSE_VIEW_EDGE), BROWSE_THUMB_EDGE) {
-                    Ok((v, t)) => (v.map(rgb), Some(rgb(t))),
-                    Err(_) => (None, None),
+                let edge = match req.1 {
+                    1 => Some(BROWSE_VIEW_EDGE),
+                    2 => Some(BROWSE_FULL_EDGE),
+                    _ => None,
+                };
+                let (view, thumb, hist, size) = match browse::load(&req.0, edge, BROWSE_THUMB_EDGE) {
+                    Ok(l) => {
+                        let hist = l.view.as_ref().filter(|_| req.1 == 1).map(browse::histogram);
+                        (l.view.map(rgb), Some(rgb(l.thumb)), hist, l.size)
+                    }
+                    Err(_) => (None, None, None, [0, 0]),
                 };
                 queue.0.lock().unwrap_or_else(|e| e.into_inner()).busy.remove(&req);
-                if out.send(Msg::BrowseLoaded { path: req.0, view, thumb }).is_err() {
+                if out.send(Msg::BrowseLoaded { path: req.0, kind: req.1, view, thumb, hist, size }).is_err() {
                     return;
                 }
                 ctx.request_repaint();
@@ -265,15 +280,63 @@ struct Browser {
     show: usize,
     thumbs: HashMap<PathBuf, egui::TextureHandle>,
     views: HashMap<PathBuf, egui::TextureHandle>,
+    /// Every pixel of the current photo, once zoomed in past the big picture.
+    full: HashMap<PathBuf, egui::TextureHandle>,
+    /// Brightness histograms of the photos that have their big picture.
+    hists: HashMap<PathBuf, Histogram>,
+    /// Each photo's own size in pixels, so 100 % means real pixels.
+    sizes: HashMap<PathBuf, [u32; 2]>,
     failed: HashSet<PathBuf>,
     /// Plain stems of photos that have an edited copy in the folder.
     edited: HashSet<String>,
     queue: SharedQueue,
     /// What was last put in the queue, so it is only rebuilt when something changed.
-    want_key: Option<(Option<PathBuf>, usize, usize, usize)>,
+    want_key: Option<(Option<PathBuf>, usize, usize, usize, bool)>,
     /// Filmstrip scroll position, and whether to bring the current photo into view.
     strip_x: f32,
     reveal: bool,
+    /// Zoom (1 fits the photo in the window) and pan (screen points), and
+    /// the photo they belong to: another photo starts fitted again.
+    zoom: f32,
+    pan: Vec2,
+    zoom_of: Option<PathBuf>,
+    /// The big picture is magnified, so every pixel should be loaded.
+    want_full: bool,
+    show_hist: bool,
+}
+
+impl Browser {
+    /// Drop everything loaded for a photo (it changed or went away).
+    fn forget(&mut self, p: &PathBuf) {
+        self.thumbs.remove(p);
+        self.views.remove(p);
+        self.full.remove(p);
+        self.hists.remove(p);
+        self.sizes.remove(p);
+        self.failed.remove(p);
+    }
+
+    /// Keep what's loaded for a photo that was renamed.
+    fn rename(&mut self, from: &std::path::Path, to: &std::path::Path) {
+        let to = to.to_path_buf();
+        for map in [&mut self.thumbs, &mut self.views, &mut self.full] {
+            if let Some(t) = map.remove(from) {
+                map.insert(to.clone(), t);
+            }
+        }
+        if let Some(h) = self.hists.remove(from) {
+            self.hists.insert(to.clone(), h);
+        }
+        if let Some(sz) = self.sizes.remove(from) {
+            self.sizes.insert(to.clone(), sz);
+        }
+        if self.failed.remove(from) {
+            self.failed.insert(to.clone());
+        }
+        if self.zoom_of.as_deref() == Some(from) {
+            self.zoom_of = Some(to);
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -375,7 +438,10 @@ fn layer_contains(l: &Layer, map: &Map, p: Pos2) -> bool {
     let d = p - c;
     let (u, v) = (d.x * co + d.y * s, -d.x * s + d.y * co);
     if l.warp.is_identity() {
-        return u.abs() <= w * 0.5 && v.abs() <= h * 0.5;
+        // only the part the crop keeps can be picked
+        let c = l.crop_rect();
+        let (nu, nv) = (u / w.max(1e-3) + 0.5, v / h.max(1e-3) + 0.5);
+        return (c[0]..=c[2]).contains(&nu) && (c[1]..=c[3]).contains(&nv);
     }
     point_in_polygon(&l.outline(map.long(), 12), [u, v])
 }
@@ -832,12 +898,20 @@ impl App {
                 show: 0,
                 thumbs: HashMap::new(),
                 views: HashMap::new(),
+                full: HashMap::new(),
+                hists: HashMap::new(),
+                sizes: HashMap::new(),
                 failed: HashSet::new(),
                 edited: HashSet::new(),
                 queue,
                 want_key: None,
                 strip_x: 0.0,
                 reveal: true,
+                zoom: 1.0,
+                pan: Vec2::ZERO,
+                zoom_of: None,
+                want_full: false,
+                show_hist: true,
             },
             jobs,
             tx,
@@ -1355,21 +1429,33 @@ impl App {
                     self.dialog_open = false;
                     self.browse_open(d, None);
                 }
-                Msg::BrowseLoaded { path, view, thumb } => {
+                Msg::BrowseLoaded { path, kind, view, thumb, hist, size } => {
                     let opts = egui::TextureOptions::LINEAR;
                     match thumb {
                         Some(t) => {
-                            self.browse.thumbs.insert(path.clone(), ctx.load_texture("browse_thumb", t, opts));
+                            if !self.browse.thumbs.contains_key(&path) {
+                                self.browse.thumbs.insert(path.clone(), ctx.load_texture("browse_thumb", t, opts));
+                            }
+                            self.browse.sizes.insert(path.clone(), size);
                         }
                         None => {
                             self.browse.failed.insert(path.clone());
                         }
                     }
-                    // a big picture only matters while the photo is still near the current one
-                    if let Some(v) = view
-                        && self.browse_nearby().contains(&path)
-                    {
-                        self.browse.views.insert(path, ctx.load_texture("browse_view", v, opts));
+                    if let Some(h) = hist {
+                        self.browse.hists.insert(path.clone(), h);
+                    }
+                    if let Some(v) = view {
+                        if kind == 2 {
+                            // every pixel: only for the photo being looked at
+                            if self.browse.cur.as_ref() == Some(&path) {
+                                self.browse.full.clear();
+                                self.browse.full.insert(path, ctx.load_texture("browse_full", v, egui::TextureOptions { mipmap_mode: Some(egui::TextureFilter::Linear), ..opts }));
+                            }
+                        } else if self.browse_nearby().contains(&path) {
+                            // a big picture only matters while the photo is still near the current one
+                            self.browse.views.insert(path, ctx.load_texture("browse_view", v, opts));
+                        }
                     }
                 }
                 Msg::DetailReady(path, edge, img) => {
@@ -1521,8 +1607,11 @@ impl App {
             l.group = 0;
         }
         // While a slider or brush is held, slow renders are drafted at half size so
-        // the preview keeps up; the full-size render follows on release.
-        let interacting = ctx.input(|i| i.pointer.any_down()) && self.full_ms > 45.0;
+        // the preview keeps up; the full-size render follows on release. Not
+        // while retouching: a clone stroke has to be judged on the sharp
+        // picture, zoomed in, or there's nothing to see.
+        let retouching = TABS[self.tab].0 == Tab::Retouch;
+        let interacting = ctx.input(|i| i.pointer.any_down()) && self.full_ms > 45.0 && !retouching;
 
         // Zoomed in past the preview's resolution: render from a sharper source
         // once it's ready (built in the background, then reused while zoomed).
@@ -2011,6 +2100,9 @@ impl App {
         if b.dir.as_ref() != Some(&dir) {
             b.thumbs.clear();
             b.views.clear();
+            b.full.clear();
+            b.hists.clear();
+            b.sizes.clear();
             b.failed.clear();
             b.cur = None;
             b.strip_x = 0.0;
@@ -2022,9 +2114,7 @@ impl App {
                 let t = std::fs::metadata(&p).and_then(|m| m.modified()).ok();
                 // a file that changed (an export written again) gets reloaded
                 if old.get(&p).is_some_and(|o| *o != t) {
-                    b.thumbs.remove(&p);
-                    b.views.remove(&p);
-                    b.failed.remove(&p);
+                    b.forget(&p);
                 }
                 (p, t)
             })
@@ -2032,6 +2122,9 @@ impl App {
         let have: HashSet<&PathBuf> = b.files.iter().map(|(p, _)| p).collect();
         b.thumbs.retain(|p, _| have.contains(p));
         b.views.retain(|p, _| have.contains(p));
+        b.full.retain(|p, _| have.contains(p));
+        b.hists.retain(|p, _| have.contains(p));
+        b.sizes.retain(|p, _| have.contains(p));
         if let Some(s) = select.filter(|s| have.contains(s)) {
             b.cur = Some(s);
         }
@@ -2098,7 +2191,7 @@ impl App {
     /// neighbours, then thumbnails outwards from it.
     fn browse_request(&mut self) {
         let b = &self.browse;
-        let key = (b.cur.clone(), b.files.len(), b.show, b.thumbs.len() + b.views.len() + b.failed.len());
+        let key = (b.cur.clone(), b.files.len(), b.show, b.thumbs.len() + b.views.len() + b.full.len() + b.failed.len(), b.want_full);
         if b.want_key.as_ref() == Some(&key) {
             return;
         }
@@ -2106,15 +2199,24 @@ impl App {
         let near = self.browse_nearby();
         let b = &mut self.browse;
         b.views.retain(|p, _| near.contains(p));
+        b.hists.retain(|p, _| near.contains(p));
+        let cur = b.cur.clone();
+        b.full.retain(|p, _| Some(p) == cur.as_ref());
         let at = b.cur.as_ref().and_then(|c| vis.iter().position(|&i| b.files[i].0 == *c)).unwrap_or(0);
-        // nearby big pictures, closest first
         let mut want: Vec<LoadReq> = Vec::new();
+        // zoomed in: every pixel of the current photo comes first
+        if b.want_full
+            && let Some(c) = cur.filter(|c| !b.full.contains_key(c) && !b.failed.contains(c))
+        {
+            want.push((c, 2));
+        }
+        // nearby big pictures, closest first
         let mut near_sorted = near.clone();
         let pos = |p: &PathBuf| vis.iter().position(|&i| b.files[i].0 == *p).unwrap_or(0);
         near_sorted.sort_by_key(|p| pos(p).abs_diff(at));
         for p in near_sorted {
             if !b.views.contains_key(&p) && !b.failed.contains(&p) {
-                want.push((p, true));
+                want.push((p, 1));
             }
         }
         // then thumbnails, spreading out from the current photo
@@ -2123,7 +2225,7 @@ impl App {
         for i in order {
             let p = &b.files[vis[i]].0;
             if !b.thumbs.contains_key(p) && !b.failed.contains(p) && !want.iter().any(|(w, _)| w == p) {
-                want.push((p.clone(), false));
+                want.push((p.clone(), 0));
             }
         }
         let (m, cv) = &*b.queue;
@@ -2150,14 +2252,7 @@ impl App {
         if let Some(f) = b.files.iter_mut().find(|(f, _)| *f == p) {
             f.0 = to.clone();
         }
-        for map in [&mut b.thumbs, &mut b.views] {
-            if let Some(t) = map.remove(&p) {
-                map.insert(to.clone(), t);
-            }
-        }
-        if b.failed.remove(&p) {
-            b.failed.insert(to.clone());
-        }
+        b.rename(&p, &to);
         b.cur = Some(to.clone());
         self.renamed(&p, &to);
         self.browse_index();
@@ -2194,9 +2289,7 @@ impl App {
             Ok(()) => {
                 let b = &mut self.browse;
                 b.files.retain(|(f, _)| *f != p);
-                b.thumbs.remove(&p);
-                b.views.remove(&p);
-                b.failed.remove(&p);
+                b.forget(&p);
                 b.cur = None;
                 self.browse_index();
                 self.browse_settle(at);
@@ -2284,17 +2377,83 @@ impl App {
         let cur = self.browse.files[vis[at]].0.clone();
 
         // the big picture (the thumbnail stands in while it loads)
-        let resp = ui.interact(view_r, Id::unique("browse_view"), Sense::click());
+        let resp = ui.interact(view_r, Id::unique("browse_view"), Sense::click_and_drag());
         if resp.double_clicked() {
             self.browse_edit(&ctx);
         }
-        let tex = self.browse.views.get(&cur).or_else(|| self.browse.thumbs.get(&cur));
+        if self.browse.zoom_of.as_ref() != Some(&cur) {
+            // another photo starts fitted
+            self.browse.zoom = 1.0;
+            self.browse.pan = Vec2::ZERO;
+            self.browse.zoom_of = Some(cur.clone());
+        }
+        let b = &self.browse;
+        let tex = b.full.get(&cur).or_else(|| b.views.get(&cur)).or_else(|| b.thumbs.get(&cur)).map(|t| (t.id(), t.size_vec2()));
         let area = view_r.shrink2(vec2(64.0, 24.0));
-        if let Some(t) = tex {
-            let s = t.size_vec2();
+        if let Some((tid, s)) = tex {
             let f = (area.width() / s.x).min(area.height() / s.y);
-            let r = Rect::from_center_size(area.center(), s * f);
-            painter.image(t.id(), r, Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), Color32::WHITE);
+            let fitted = s * f;
+            // the photo's own pixels, for 100 % and the zoom limit
+            let real = b.sizes.get(&cur).map(|z| vec2(z[0] as f32, z[1] as f32)).filter(|z| z.x > 0.0).unwrap_or(s);
+            let one = real.x / fitted.x;
+            let max_zoom = (one * BROWSE_MAX_PX).max(2.0);
+            let (zoom_before, pan_before) = (b.zoom, b.pan);
+            let mut zoom = b.zoom;
+            let mut pan = b.pan;
+            // wheel or pinch zooms around the pointer; Z flips between fit and 100 %
+            let hover = resp.hover_pos();
+            let mut factor = 1.0;
+            if hover.is_some() {
+                let (wheel, pinch) = ctx.input(|i| (i.smooth_scroll_delta.y, i.zoom_delta()));
+                factor = (wheel * 0.0025).exp() * pinch;
+            }
+            let keys = ctx.input(|i| (!i.modifiers.command && i.key_pressed(egui::Key::Z), i.key_pressed(egui::Key::Num0), i.key_pressed(egui::Key::Plus) || i.key_pressed(egui::Key::Equals), i.key_pressed(egui::Key::Minus)));
+            let mut target = None;
+            if keys.0 {
+                target = Some(if zoom > 1.01 { 1.0 } else { one.max(1.0) });
+            }
+            if keys.1 {
+                target = Some(1.0);
+            }
+            if keys.2 {
+                factor *= 1.5;
+            }
+            if keys.3 {
+                factor /= 1.5;
+            }
+            let new_zoom = target.unwrap_or(zoom * factor).clamp(1.0, max_zoom);
+            if (new_zoom - zoom).abs() > 1e-5 {
+                // keep the point under the pointer (or the middle, from the keyboard) in place
+                let anchor = hover.filter(|_| target.is_none()).unwrap_or(area.center()) - area.center();
+                pan = anchor - (anchor - pan) * (new_zoom / zoom);
+                zoom = new_zoom;
+            }
+            if resp.dragged() && zoom > 1.0 {
+                pan += resp.drag_delta();
+            }
+            if resp.dragged() && zoom > 1.0 {
+                ctx.set_cursor_icon(egui::CursorIcon::Grabbing);
+            } else if zoom > 1.0 && resp.hovered() {
+                ctx.set_cursor_icon(egui::CursorIcon::Grab);
+            }
+            // keep the photo over the window: it never slides off
+            let shown = fitted * zoom;
+            let lim = ((shown - area.size()) * 0.5).max(Vec2::ZERO);
+            pan = pan.clamp(-lim, lim);
+            if zoom <= 1.0 {
+                pan = Vec2::ZERO;
+            }
+            let b = &mut self.browse;
+            b.zoom = zoom;
+            b.pan = pan;
+            // magnified past the big picture: load every pixel
+            b.want_full = zoom > 1.0 && (b.full.contains_key(&cur) || shown.x > s.x * 1.05);
+            if (zoom, pan) != (zoom_before, pan_before) {
+                ctx.request_repaint();
+            }
+            let r = Rect::from_center_size(area.center() + pan, shown);
+            painter.with_clip_rect(view_r).image(tid, r, Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), Color32::WHITE);
+            let r = r.intersect(view_r.shrink(8.0));
             // badges along the top-left corner of the picture
             let mut x = r.left() + 10.0;
             let mut badge = |text: &str, bg: Color32, fg: Color32| {
@@ -2313,9 +2472,29 @@ impl App {
             } else if self.browse.edited.contains(&browse::plain_stem(&cur)) {
                 badge("Edited", Color32::from_black_alpha(170), k::LABEL);
             }
+            // how far in, while zoomed (100 % is the photo's own pixels)
+            if zoom > 1.001 {
+                let text = format!("{:.0} %", zoom / one * 100.0);
+                let g = painter.layout_no_wrap(text, k::font_semibold(12.0), k::LABEL);
+                let br = Rect::from_center_size(pos2(view_r.center().x, view_r.bottom() - 26.0), vec2(g.size().x + 24.0, 24.0));
+                painter.rect_filled(br, CornerRadius::same(12), Color32::from_black_alpha(170));
+                painter.galley(br.center() - g.size() / 2.0, g, k::LABEL);
+            }
         } else {
             let text = if self.browse.failed.contains(&cur) { "Can't show this photo" } else { "Loading…" };
             painter.text(area.center(), Align2::CENTER_CENTER, text, k::font(13.0), k::LABEL3);
+        }
+
+        // the photo's histogram in the top-right corner (H hides it)
+        if ctx.input(|i| i.key_pressed(egui::Key::H) && !i.modifiers.command) {
+            self.browse.show_hist = !self.browse.show_hist;
+        }
+        if self.browse.show_hist
+            && let Some(h) = self.browse.hists.get(&cur)
+        {
+            let hr = Rect::from_min_size(pos2(view_r.right() - 16.0 - 220.0, view_r.top() + 16.0), vec2(220.0, 72.0));
+            painter.rect_filled(hr, CornerRadius::same(12), Color32::from_black_alpha(150));
+            draw_histogram(&painter, hr, h, self.prefs.histogram);
         }
 
         // previous / next arrows at the sides
@@ -3265,6 +3444,22 @@ impl App {
         self.clone_pick_source || ctx.input(|i| i.modifiers.command || i.modifiers.alt)
     }
 
+    /// The photo's size (any resolution will do: strokes are normalised).
+    fn photo_dims(&self) -> (f32, f32) {
+        self.doc.as_ref().map(|d| (d.preview.w as f32, d.preview.h as f32)).unwrap_or((1.0, 1.0))
+    }
+
+    /// A frame point → the same spot on the photo, where clone strokes live.
+    fn to_photo(&self, n: [f32; 2]) -> [f32; 2] {
+        let (w, h) = self.photo_dims();
+        pipeline::frame_to_photo(&self.params, w, h, n)
+    }
+
+    fn to_frame(&self, n: [f32; 2]) -> [f32; 2] {
+        let (w, h) = self.photo_dims();
+        pipeline::photo_to_frame(&self.params, w, h, n)
+    }
+
     fn clone_set_source(&mut self, o: Pos2) {
         let map = self.mask_map(self.last_img_rect);
         self.clone_source = Some(map.s2n(o));
@@ -3286,16 +3481,20 @@ impl App {
             return;
         };
         let map = self.mask_map(self.last_img_rect);
-        let at = map.s2n(o);
+        // strokes are kept on the photo itself, so they turn and straighten with it
+        let at = self.to_photo(map.s2n(o));
+        let src = self.to_photo(src);
         // the first stroke fixes the distance between brush and source; later
         // strokes keep it, so the source travels with the brush
         let offset = *self.clone_offset.get_or_insert([src[0] - at[0], src[1] - at[1]]);
+        let (w, h) = self.photo_dims();
         self.params.retouch.push(CloneStroke {
             pts: vec![at],
-            radius: brush_radius(self.clone_size),
+            radius: brush_radius(self.clone_size) * pipeline::frame_to_photo_len(&self.params, w, h),
             feather: self.clone_feather,
             opacity: self.clone_opacity,
             offset,
+            photo: true,
         });
         self.clone_painting = true;
     }
@@ -3318,11 +3517,12 @@ impl App {
         let map = self.mask_map(img);
         if self.clone_painting {
             if let Some(p) = ctx.input(|i| i.pointer.latest_pos())
-                && let Some(st) = self.params.retouch.last_mut()
+                && let Some(last) = self.params.retouch.last().and_then(|st| st.pts.last().copied())
+                && map.n2s(self.to_frame(last)).distance(p) > 2.0
             {
-                let last = map.n2s(*st.pts.last().unwrap_or(&[0.0, 0.0]));
-                if last.distance(p) > 2.0 {
-                    st.pts.push(map.s2n(p));
+                let n = self.to_photo(map.s2n(p));
+                if let Some(st) = self.params.retouch.last_mut() {
+                    st.pts.push(n);
                 }
             }
             if !resp.dragged() || resp.drag_stopped() {
@@ -3343,14 +3543,16 @@ impl App {
             }
         };
         let source_col = Color32::from_rgb(48, 209, 88);
-        let f = map.frame();
         let r = brush_radius(self.clone_size) * map.long();
         let hover = ctx.input(|i| i.pointer.hover_pos()).filter(|p| clip.contains(*p) && img.contains(*p));
 
         // the source: where the brush copies from right now
         let source_at = |h: Option<Pos2>| -> Option<Pos2> {
             match (self.clone_offset, h, self.clone_source) {
-                (Some(off), Some(h), _) => Some(h + vec2(off[0] * f.x, off[1] * f.y)),
+                (Some(off), Some(h), _) => {
+                    let at = self.to_photo(map.s2n(h));
+                    Some(map.n2s(self.to_frame([at[0] + off[0], at[1] + off[1]])))
+                }
                 (None, _, Some(s)) => Some(map.n2s(s)),
                 _ => None,
             }
@@ -4115,28 +4317,8 @@ impl App {
         let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 78.0), Sense::hover());
         let painter = ui.painter_at(rect);
         painter.rect_filled(rect, CornerRadius::same(12), k::CARD);
-        let inner = rect.shrink2(vec2(10.0, 10.0));
-        let h = &self.hist;
-        if h.l.is_empty() {
-            painter.text(rect.center(), Align2::CENTER_CENTER, "Histogram", k::font(11.0), k::LABEL3);
+        if !draw_histogram(&painter, rect, &self.hist, self.prefs.histogram) {
             return;
-        }
-        let n = h.l.len();
-        let bw = inner.width() / n as f32;
-        let rgb = [
-            (&h.r, Color32::from_rgba_unmultiplied(255, 69, 58, 90)),
-            (&h.g, Color32::from_rgba_unmultiplied(48, 209, 88, 80)),
-            (&h.b, Color32::from_rgba_unmultiplied(10, 132, 255, 100)),
-            (&h.l, Color32::from_rgba_unmultiplied(235, 235, 245, 60)),
-        ];
-        let luma = [(&h.l, Color32::from_rgba_unmultiplied(235, 235, 245, 150))];
-        let chans: &[(&Vec<f32>, Color32)] = if self.prefs.histogram == 1 { &luma } else { &rgb };
-        for &(vals, col) in chans {
-            for (i, v) in vals.iter().enumerate() {
-                let x = inner.left() + i as f32 * bw;
-                let top = inner.bottom() - v * inner.height();
-                painter.rect_filled(Rect::from_min_max(pos2(x, top), pos2(x + bw + 0.3, inner.bottom())), 0.0, col);
-            }
         }
         if self.prefs.show_render_time {
             painter.text(
@@ -4148,6 +4330,40 @@ impl App {
             );
         }
     }
+}
+
+/// Bars of how many pixels there are at each brightness, left dark, right
+/// bright, inside `rect`. `mode` 0 RGB, 1 luminance. False when there's no
+/// histogram yet (a label is drawn instead).
+fn draw_histogram(painter: &egui::Painter, rect: Rect, h: &Histogram, mode: usize) -> bool {
+    {
+        let inner = rect.shrink2(vec2(10.0, 10.0));
+        if h.l.is_empty() {
+            painter.text(rect.center(), Align2::CENTER_CENTER, "Histogram", k::font(11.0), k::LABEL3);
+            return false;
+        }
+        let n = h.l.len();
+        let bw = inner.width() / n as f32;
+        let rgb = [
+            (&h.r, Color32::from_rgba_unmultiplied(255, 69, 58, 90)),
+            (&h.g, Color32::from_rgba_unmultiplied(48, 209, 88, 80)),
+            (&h.b, Color32::from_rgba_unmultiplied(10, 132, 255, 100)),
+            (&h.l, Color32::from_rgba_unmultiplied(235, 235, 245, 60)),
+        ];
+        let luma = [(&h.l, Color32::from_rgba_unmultiplied(235, 235, 245, 150))];
+        let chans: &[(&Vec<f32>, Color32)] = if mode == 1 { &luma } else { &rgb };
+        for &(vals, col) in chans {
+            for (i, v) in vals.iter().enumerate() {
+                let x = inner.left() + i as f32 * bw;
+                let top = inner.bottom() - v * inner.height();
+                painter.rect_filled(Rect::from_min_max(pos2(x, top), pos2(x + bw + 0.3, inner.bottom())), 0.0, col);
+            }
+        }
+        true
+    }
+}
+
+impl App {
 
     fn tab_presets(&mut self, ui: &mut Ui) {
         let looks = self.all_looks();
@@ -4925,6 +5141,19 @@ impl App {
             v.push(v[0]);
             v
         });
+        if l.is_cropped() && l.warp.is_identity() {
+            // the part of the layer the crop keeps
+            let (w, h) = l.size(map.long());
+            let (s, co) = l.rotation.to_radians().sin_cos();
+            let cr = l.crop_rect();
+            let at = |u: f32, v: f32| {
+                let (x, y) = ((u - 0.5) * w, (v - 0.5) * h);
+                c + vec2(x * co - y * s, x * s + y * co)
+            };
+            let kept = vec![at(cr[0], cr[1]), at(cr[2], cr[1]), at(cr[2], cr[3]), at(cr[0], cr[3]), at(cr[0], cr[1])];
+            painter.add(egui::Shape::line(kept.clone(), Stroke::new(3.0, Color32::from_black_alpha(70))));
+            painter.add(egui::Shape::line(kept, Stroke::new(1.2, k::ACCENT)));
+        }
         if l.locked {
             // a locked layer only shows where it is, without handles
             painter.add(egui::Shape::dashed_line(bent.as_ref().unwrap_or(&outline), Stroke::new(1.2, Color32::from_white_alpha(170)), 6.0, 4.0));
@@ -5562,6 +5791,24 @@ impl App {
             l.flip = false;
             l.stretch = 1.0;
             l.warp = crate::layers::Warp::default();
+        }
+        let l = &mut self.params.layers[i];
+        if k::section(ui, "Crop", l.is_cropped(), |ui| {
+            k::caption(ui, "Cut the layer down to part of itself. What stays keeps its place on the canvas.");
+            ui.add_space(4.0);
+            let mut cut = [l.crop[0], l.crop[1], 1.0 - l.crop[2], 1.0 - l.crop[3]];
+            for (v, name) in cut.iter_mut().zip(["Left", "Top", "Right", "Bottom"]) {
+                k::slider(ui, name, v, 0.0..=1.0, 0.0, Fmt::Amount);
+            }
+            // a side can't pass the opposite one
+            cut[0] = cut[0].clamp(0.0, 0.99 - cut[2].clamp(0.0, 0.99));
+            cut[1] = cut[1].clamp(0.0, 0.99 - cut[3].clamp(0.0, 0.99));
+            cut[2] = cut[2].clamp(0.0, 0.99 - cut[0]);
+            cut[3] = cut[3].clamp(0.0, 0.99 - cut[1]);
+            l.crop = [cut[0], cut[1], 1.0 - cut[2], 1.0 - cut[3]];
+            ui.add_space(4.0);
+        }) {
+            l.crop = crate::layers::FULL;
         }
         if (self.prefs.magnet, self.prefs.magnet_pivot) != magnet_before {
             self.persist();

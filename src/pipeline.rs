@@ -819,19 +819,86 @@ fn percentile_luma(img: &Img, q: f32) -> f32 {
 /// Rotate, flip, straighten and crop; also returns where the crop sits in the
 /// frame so masks can be mapped onto the result.
 fn geometry(src: &Img, p: &Params) -> (Img, crate::masks::Space) {
-    let mut img = rotate90(src, p.rotate % 4);
+    // the photo's own retouching goes first, so it turns with the photo
+    let retouched = p.retouch.iter().any(|s| s.photo).then(|| {
+        let mut s = src.clone();
+        crate::retouch::apply(&mut s, &p.retouch, true);
+        s
+    });
+    let mut img = rotate90(retouched.as_ref().unwrap_or(src), p.rotate % 4);
     if p.flip_h {
         img.px.par_chunks_mut(img.w).for_each(|row| row.reverse());
     }
     if p.straighten.abs() > 0.01 {
         img = straighten(&img, p.straighten.to_radians());
     }
-    if !p.retouch.is_empty() {
-        crate::retouch::apply(&mut img, &p.retouch);
+    if p.retouch.iter().any(|s| !s.photo) {
+        crate::retouch::apply(&mut img, &p.retouch, false);
     }
     let (ox, oy, _, _) = crop_px(img.w, img.h, p.crop);
     let space = crate::masks::Space { fw: img.w as f32, fh: img.h as f32, ox: ox as f32, oy: oy as f32 };
     (crop(img, p.crop), space)
+}
+
+/// How much `straighten` enlarges the picture so it still fills the frame.
+fn straighten_zoom(w: f32, h: f32, deg: f32) -> f32 {
+    let a = deg.to_radians();
+    let (s, c) = (a.abs().sin(), a.abs().cos());
+    ((w * c + h * s) / w).max((w * s + h * c) / h)
+}
+
+/// A point of the turned, flipped and straightened frame (normalised) →
+/// the same spot on the photo itself (normalised), for a photo of `w` × `h`.
+pub fn frame_to_photo(p: &Params, w: f32, h: f32, n: [f32; 2]) -> [f32; 2] {
+    let t = p.rotate % 4;
+    let (fw, fh) = if t % 2 == 1 { (h, w) } else { (w, h) };
+    let mut q = n;
+    if p.straighten.abs() > 0.01 {
+        let zoom = straighten_zoom(fw, fh, p.straighten);
+        let (sa, ca) = (-p.straighten.to_radians()).sin_cos();
+        let (dx, dy) = ((n[0] - 0.5) * fw / zoom, (n[1] - 0.5) * fh / zoom);
+        q = [(0.5 * fw + dx * ca - dy * sa) / fw, (0.5 * fh + dx * sa + dy * ca) / fh];
+    }
+    if p.flip_h {
+        q[0] = 1.0 - q[0];
+    }
+    match t {
+        1 => [q[1], 1.0 - q[0]],
+        2 => [1.0 - q[0], 1.0 - q[1]],
+        3 => [1.0 - q[1], q[0]],
+        _ => q,
+    }
+}
+
+/// The inverse of `frame_to_photo`.
+pub fn photo_to_frame(p: &Params, w: f32, h: f32, n: [f32; 2]) -> [f32; 2] {
+    let t = p.rotate % 4;
+    let (fw, fh) = if t % 2 == 1 { (h, w) } else { (w, h) };
+    let mut q = match t {
+        1 => [1.0 - n[1], n[0]],
+        2 => [1.0 - n[0], 1.0 - n[1]],
+        3 => [n[1], 1.0 - n[0]],
+        _ => n,
+    };
+    if p.flip_h {
+        q[0] = 1.0 - q[0];
+    }
+    if p.straighten.abs() > 0.01 {
+        let zoom = straighten_zoom(fw, fh, p.straighten);
+        let (sa, ca) = p.straighten.to_radians().sin_cos();
+        let (dx, dy) = ((q[0] - 0.5) * fw, (q[1] - 0.5) * fh);
+        q = [(0.5 * fw + (dx * ca - dy * sa) * zoom) / fw, (0.5 * fh + (dx * sa + dy * ca) * zoom) / fh];
+    }
+    q
+}
+
+/// Long-edge units on the frame → on the photo (straightening enlarges it).
+pub fn frame_to_photo_len(p: &Params, w: f32, h: f32) -> f32 {
+    if p.straighten.abs() <= 0.01 {
+        return 1.0;
+    }
+    let (fw, fh) = if p.rotate % 2 == 1 { (h, w) } else { (w, h) };
+    1.0 / straighten_zoom(fw, fh, p.straighten)
 }
 
 fn rotate90(src: &Img, turns: u8) -> Img {
@@ -859,9 +926,8 @@ fn rotate90(src: &Img, turns: u8) -> Img {
 
 fn straighten(img: &Img, a: f32) -> Img {
     let (w, h) = (img.w as f32, img.h as f32);
-    let (s, c) = (a.abs().sin(), a.abs().cos());
     // zoom needed so the rotated image still covers the whole frame
-    let zoom = ((w * c + h * s) / w).max((w * s + h * c) / h);
+    let zoom = straighten_zoom(w, h, a.to_degrees());
     let (cx, cy) = (w / 2.0, h / 2.0);
     let (sa, ca) = ((-a).sin(), (-a).cos());
     let mut out = Img::new(img.w, img.h);
@@ -2045,6 +2111,46 @@ pub fn builtin_presets() -> Vec<(String, Params)> {
 mod tests {
     use super::*;
     use crate::masks::{Mask, Shape};
+
+    #[test]
+    fn frame_and_photo_points_map_both_ways() {
+        for rotate in 0..4u8 {
+            for flip_h in [false, true] {
+                for straighten in [0.0, 7.5, -20.0] {
+                    let p = Params { rotate, flip_h, straighten, ..Params::default() };
+                    for n in [[0.3, 0.6], [0.9, 0.1], [0.5, 0.5]] {
+                        let back = photo_to_frame(&p, 300.0, 200.0, frame_to_photo(&p, 300.0, 200.0, n));
+                        assert!((back[0] - n[0]).abs() < 1e-4 && (back[1] - n[1]).abs() < 1e-4, "{rotate} {flip_h} {straighten} {n:?} → {back:?}");
+                    }
+                }
+            }
+        }
+        // a quarter turn clockwise: the photo's top-left ends up top-right
+        let p = Params { rotate: 1, ..Params::default() };
+        let f = photo_to_frame(&p, 300.0, 200.0, [0.0, 0.0]);
+        assert!((f[0] - 1.0).abs() < 1e-6 && f[1].abs() < 1e-6);
+    }
+
+    #[test]
+    fn retouching_turns_with_the_photo() {
+        // a white spot cloned onto a black left half stays on the same part of
+        // the photo after the photo is turned and straightened
+        let (w, h) = (120usize, 80usize);
+        let px = (0..w * h).map(|i| if i % w < 60 { [0.0; 3] } else { [1.0; 3] }).collect();
+        let src = Img { w, h, px, alpha: None };
+        let st = crate::retouch::CloneStroke { pts: vec![[0.25, 0.5]], radius: 0.06, feather: 0.0, opacity: 1.0, offset: [0.5, 0.0], photo: true };
+        for (rotate, straighten) in [(0u8, 0.0f32), (1, 0.0), (3, 10.0)] {
+            let p = Params { rotate, straighten, retouch: vec![st.clone()], ..Params::default() };
+            let (img, _) = geometry(&src, &p);
+            let f = photo_to_frame(&p, w as f32, h as f32, [0.25, 0.5]);
+            let at = img.px[(f[1] * img.h as f32) as usize * img.w + (f[0] * img.w as f32) as usize];
+            assert!(at[0] > 0.95, "rotate {rotate}, straighten {straighten}: {at:?}");
+            // and the black half next to it is still black
+            let o = photo_to_frame(&p, w as f32, h as f32, [0.4, 0.5]);
+            let near = img.px[(o[1] * img.h as f32) as usize * img.w + (o[0] * img.w as f32) as usize];
+            assert!(near[0] < 0.05, "rotate {rotate}: {near:?}");
+        }
+    }
 
     fn grey(w: usize, h: usize) -> Img {
         Img { w, h, px: vec![[0.5; 3]; w * h], alpha: None }

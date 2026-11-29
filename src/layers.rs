@@ -111,6 +111,10 @@ pub struct Layer {
     pub warp: Warp,
     /// A text layer: its pixels are drawn from this instead of a file.
     pub text: Option<crate::text::TextSpec>,
+    /// The part of the layer that shows: left, top, right, bottom as fractions
+    /// of its width and height, as it shows on the canvas. The rest is cut away, and
+    /// what stays keeps its place on the canvas.
+    pub crop: [f32; 4],
 }
 
 /// Bends a layer: first the mesh moves points within the layer, then the
@@ -321,11 +325,34 @@ impl Default for Layer {
             behind: false,
             warp: Warp::default(),
             text: None,
+            crop: FULL,
         }
     }
 }
 
+/// A layer crop that keeps the whole layer.
+pub const FULL: [f32; 4] = [0.0, 0.0, 1.0, 1.0];
+
 impl Layer {
+    /// The crop, kept in order and at least a sliver wide.
+    pub fn crop_rect(&self) -> [f32; 4] {
+        let c = self.crop;
+        let (l, t) = (c[0].clamp(0.0, 0.99), c[1].clamp(0.0, 0.99));
+        [l, t, c[2].clamp(l + 0.01, 1.0), c[3].clamp(t + 0.01, 1.0)]
+    }
+
+    pub fn is_cropped(&self) -> bool {
+        self.crop_rect() != FULL
+    }
+
+    /// How much of the point (u, v) (0..1 across the layer) is inside the
+    /// crop, anti-aliased over a pixel; a layer of `lw` × `lh` pixels.
+    #[inline]
+    pub fn crop_cover(c: &[f32; 4], u: f32, v: f32, lw: f32, lh: f32) -> f32 {
+        let d = ((u - c[0]) * lw).min((c[2] - u) * lw).min((v - c[1]) * lh).min((c[3] - v) * lh);
+        (d + 0.5).clamp(0.0, 1.0)
+    }
+
     /// Layer size in frame pixels for a frame whose long edge is `long`.
     pub fn size(&self, long: f32) -> (f32, f32) {
         let w = self.scale * long;
@@ -584,6 +611,7 @@ fn draw(img: &mut Img, cover: Option<&mut [f32]>, l: &Layer, src: &Source, sp: &
     // the coarsest level that still has at least one texel per output pixel
     let lev = src.levels.iter().rev().find(|v| v.w as f32 >= lw * 0.98).unwrap_or(&src.levels[0]);
     let (opacity, blend, flip, w) = (l.opacity.clamp(0.0, 1.0), l.blend, l.flip, img.w);
+    let crop = l.crop_rect();
     let rows = img.px[y0 * w..y1 * w].par_chunks_mut(w);
     let covers: Vec<Option<&mut [f32]>> = match cover {
         Some(c) => c[y0 * w..y1 * w].chunks_mut(w).map(Some).collect(),
@@ -599,9 +627,8 @@ fn draw(img: &mut Img, cover: Option<&mut [f32]>, l: &Layer, src: &Source, sp: &
             if !(-0.01..=1.01).contains(&u) || !(-0.01..=1.01).contains(&v) {
                 continue;
             }
-            // anti-aliased edge: coverage from the distance to the nearest side
-            let edge = (u * lw).min((1.0 - u) * lw).min(v * lh).min((1.0 - v) * lh);
-            let cover = (edge + 0.5).clamp(0.0, 1.0);
+            // anti-aliased edge: coverage from the distance to the nearest side of the crop
+            let cover = Layer::crop_cover(&crop, u, v, lw, lh);
             if cover <= 0.0 {
                 continue;
             }
@@ -700,6 +727,7 @@ fn draw_warped(img: &mut Img, cover: Option<&mut [f32]>, l: &Layer, src: &Source
     let stretch = len(q[0], q[1]).max(len(q[3], q[2])).max(1.0);
     let lev = src.levels.iter().rev().find(|v| v.w as f32 >= lw * stretch * 0.98).unwrap_or(&src.levels[0]);
     let (opacity, blend, flip, w) = (l.opacity.clamp(0.0, 1.0), l.blend, l.flip, img.w);
+    let (crop, cropped) = (l.crop_rect(), l.is_cropped());
     let rows = img.px[by0 * w..by1 * w].par_chunks_mut(w);
     let covers: Vec<Option<&mut [f32]>> = match cover {
         Some(c) => c[by0 * w..by1 * w].chunks_mut(w).map(Some).collect(),
@@ -750,6 +778,13 @@ fn draw_warped(img: &mut Img, cover: Option<&mut [f32]>, l: &Layer, src: &Source
                 let (w2, w0, w1) = (e[0] * inv_area, e[1] * inv_area, e[2] * inv_area);
                 let u = t.uv[0][0] * w0 + t.uv[1][0] * w1 + t.uv[2][0] * w2;
                 let v = t.uv[0][1] * w0 + t.uv[1][1] * w1 + t.uv[2][1] * w2;
+                if cropped {
+                    // distance in the layer's own pixels; close enough where it's bent
+                    cov = cov.min(Layer::crop_cover(&crop, u, v, lw, lh));
+                    if cov <= 0.0 {
+                        continue;
+                    }
+                }
                 let u = if flip { 1.0 - u } else { u };
                 let tx = lev.sample(u.clamp(0.0, 1.0) * lev.w as f32, v.clamp(0.0, 1.0) * lev.h as f32);
                 let a = tx[3] * cov.min(1.0) * opacity;
@@ -768,6 +803,25 @@ mod tests {
 
     fn solid(w: u32, h: u32, rgba: [u8; 4]) -> image::DynamicImage {
         image::DynamicImage::ImageRgba8(image::RgbaImage::from_pixel(w, h, image::Rgba(rgba)))
+    }
+
+    #[test]
+    fn a_crop_cuts_the_layer_and_keeps_the_rest_in_place() {
+        register("test://blue", &solid(40, 20, [0, 0, 255, 255]));
+        let sp = Space { fw: 200.0, fh: 100.0, ox: 0.0, oy: 0.0 };
+        // 50 × 25 px centred at (60, 50): x 35..85; keep only its right half
+        let l = Layer { path: "test://blue".into(), aspect: 2.0, x: 0.3, y: 0.5, scale: 0.25, crop: [0.5, 0.0, 1.0, 1.0], ..Layer::default() };
+        let mut img = Img { w: 200, h: 100, px: vec![[0.5; 3]; 200 * 100], alpha: None };
+        composite(&mut img, std::slice::from_ref(&l), true, &sp, None);
+        assert_eq!(img.px[50 * 200 + 45], [0.5, 0.5, 0.5], "the cut half is gone");
+        assert_eq!(img.px[50 * 200 + 75], [0.0, 0.0, 1.0], "the kept half stays where it was");
+        // the same through the bent path
+        let mut w = l.clone();
+        w.warp.corners[1] = [0.0001, 0.0];
+        let mut img2 = Img { w: 200, h: 100, px: vec![[0.5; 3]; 200 * 100], alpha: None };
+        composite(&mut img2, &[w], true, &sp, None);
+        assert_eq!(img2.px[50 * 200 + 45], [0.5, 0.5, 0.5]);
+        assert!(img2.px[50 * 200 + 75][2] > 0.99);
     }
 
     #[test]

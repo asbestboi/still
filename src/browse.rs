@@ -194,14 +194,35 @@ fn fit(img: &DynamicImage, edge: u32) -> RgbImage {
     img.to_rgb8()
 }
 
+/// A photo loaded for the browser.
+pub struct Loaded {
+    /// The big picture, when it was asked for.
+    pub view: Option<RgbImage>,
+    pub thumb: RgbImage,
+    /// The size of the picture that was read, in pixels.
+    pub size: [u32; 2],
+}
+
 /// Load a photo for the browser: the big picture (when `view` gives its long
-/// edge) and a thumbnail. RAWs use their embedded preview when they have one.
-pub fn load(path: &Path, view: Option<u32>, thumb: u32) -> Result<(Option<RgbImage>, RgbImage), String> {
+/// edge) and a thumbnail. RAWs use their
+/// embedded preview when they have one.
+pub fn load(path: &Path, view: Option<u32>, thumb: u32) -> Result<Loaded, String> {
     let img = match crate::io::is_raw(path).then(|| raw_preview(path)).flatten() {
         Some(i) => i,
         None => crate::io::decode(path)?,
     };
-    Ok((view.map(|e| fit(&img, e)), fit(&img, thumb)))
+    let size = [img.width(), img.height()];
+    let view = view.map(|e| fit(&img, e));
+    // the thumbnail from the big picture when there is one: quicker
+    let thumb = fit(&view.as_ref().map(|v| DynamicImage::ImageRgb8(v.clone())).unwrap_or(img), thumb);
+    Ok(Loaded { view, thumb, size })
+}
+
+/// The brightness histogram of a picture (display values, like the editor's).
+pub fn histogram(img: &RgbImage) -> crate::pipeline::Histogram {
+    let (w, h) = (img.width() as usize, img.height() as usize);
+    let px = img.pixels().map(|p| p.0.map(|c| c as f32 / 255.0)).collect();
+    crate::pipeline::histogram(&crate::pipeline::Img { w, h, px, alpha: None })
 }
 
 #[cfg(test)]
