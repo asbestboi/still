@@ -500,6 +500,184 @@ fn text_name(t: &str) -> String {
     n
 }
 
+/// A clone stroke drawn straight onto the preview while it's painted, so the
+/// brush keeps up with the pointer however slow the full render is. It works
+/// like `retouch::apply` (copies from the picture as it was before the
+/// stroke, the dabs' coverage is their maximum times the opacity), only on
+/// the finished preview instead of the photo underneath.
+struct CloneLive {
+    /// What's painted so far, as opaque pixels over the preview, and the
+    /// same on this side.
+    tex: egui::TextureHandle,
+    out: egui::ColorImage,
+    /// The picture the stroke copies from: the preview as the stroke
+    /// started, with any earlier stroke still waiting for its render.
+    base: egui::ColorImage,
+    /// The stroke's coverage, before opacity.
+    alpha: Vec<f32>,
+    /// Box of `out` painted on: x0, y0, x1, y1.
+    dirty: Option<[usize; 4]>,
+    /// Brush radius and its hard core, in texture pixels; opacity.
+    r: f32,
+    hard: f32,
+    flow: f32,
+    /// Source minus brush, in texture pixels.
+    d: [f32; 2],
+    /// The last dab and how far along the spacing it is.
+    last: [f32; 2],
+    carry: f32,
+    /// Once the stroke is done: the preview generation that has it.
+    until: Option<u64>,
+}
+
+impl CloneLive {
+    fn new(ctx: &egui::Context, shown: &egui::ColorImage, opts: egui::TextureOptions) -> Self {
+        let size = shown.size;
+        let out = egui::ColorImage::filled(size, Color32::TRANSPARENT);
+        CloneLive {
+            tex: ctx.load_texture("clone_live", out.clone(), opts),
+            out,
+            base: shown.clone(),
+            alpha: vec![0.0; size[0] * size[1]],
+            dirty: None,
+            r: 0.5,
+            hard: 0.0,
+            flow: 1.0,
+            d: [0.0; 2],
+            last: [0.0; 2],
+            carry: 0.0,
+            until: None,
+        }
+    }
+
+    /// The preview now has every stroke: start over from it.
+    fn clear(&mut self, shown: &egui::ColorImage, opts: egui::TextureOptions) {
+        if let Some([x0, y0, x1, y1]) = self.dirty.take() {
+            let w = self.out.size[0];
+            for y in y0..y1 {
+                self.out.pixels[y * w + x0..y * w + x1].fill(Color32::TRANSPARENT);
+                self.alpha[y * w + x0..y * w + x1].fill(0.0);
+            }
+            self.tex.set_partial([x0, y0], egui::ColorImage::filled([x1 - x0, y1 - y0], Color32::TRANSPARENT), opts);
+        }
+        self.base.pixels.copy_from_slice(&shown.pixels);
+    }
+
+    /// Another stroke starts before the last one rendered: it copies from
+    /// the picture with the last one, and that one stays on screen.
+    fn bake(&mut self) {
+        if let Some([x0, y0, x1, y1]) = self.dirty {
+            let w = self.out.size[0];
+            for y in y0..y1 {
+                for i in y * w + x0..y * w + x1 {
+                    if self.out.pixels[i].a() > 0 {
+                        self.base.pixels[i] = self.out.pixels[i];
+                    }
+                    self.alpha[i] = 0.0;
+                }
+            }
+        }
+    }
+
+    /// Stamp dabs along the line from the last one to `to` (just `to` when
+    /// `first`), and put what changed on the texture.
+    fn dab_to(&mut self, to: [f32; 2], opts: egui::TextureOptions, first: bool) {
+        let (w, h) = (self.base.size[0], self.base.size[1]);
+        let r = self.r;
+        let spacing = (r * 0.2).max(0.5);
+        let mut dabs = Vec::new();
+        if first {
+            dabs.push(to);
+        } else {
+            let p = self.last;
+            let len = ((to[0] - p[0]).powi(2) + (to[1] - p[1]).powi(2)).sqrt();
+            let mut t = spacing - self.carry;
+            while t <= len {
+                let f = t / len;
+                dabs.push([p[0] + (to[0] - p[0]) * f, p[1] + (to[1] - p[1]) * f]);
+                t += spacing;
+            }
+            self.carry = (self.carry + len) % spacing;
+        }
+        self.last = to;
+        let clampx = |v: f32| (v.max(0.0) as usize).min(w);
+        let clampy = |v: f32| (v.max(0.0) as usize).min(h);
+        let (mut bx0, mut by0, mut bx1, mut by1) = (w, h, 0, 0);
+        for d in &dabs {
+            let (ix0, iy0) = (clampx((d[0] - r).floor()), clampy((d[1] - r).floor()));
+            let (ix1, iy1) = (clampx((d[0] + r).ceil()), clampy((d[1] + r).ceil()));
+            (bx0, by0, bx1, by1) = (bx0.min(ix0), by0.min(iy0), bx1.max(ix1), by1.max(iy1));
+            for y in iy0..iy1 {
+                let dy = y as f32 + 0.5 - d[1];
+                let row = &mut self.alpha[y * w..(y + 1) * w];
+                for x in ix0..ix1 {
+                    let dx = x as f32 + 0.5 - d[0];
+                    let dist = (dx * dx + dy * dy).sqrt();
+                    if dist < r {
+                        let v = 1.0 - pipeline::smoothstep(self.hard, r + 1e-3, dist);
+                        let o = &mut row[x];
+                        *o = o.max(v);
+                    }
+                }
+            }
+        }
+        if bx1 <= bx0 || by1 <= by0 {
+            return;
+        }
+        // the changed box, composited onto the picture from before the stroke
+        for y in by0..by1 {
+            for x in bx0..bx1 {
+                let i = y * w + x;
+                let a = self.alpha[i] * self.flow;
+                if a <= 1e-4 {
+                    continue;
+                }
+                let dst = self.base.pixels[i];
+                // copying from past the preview (outside the crop) shows once rendered
+                self.out.pixels[i] = match self.sample(x as f32 + 0.5 + self.d[0], y as f32 + 0.5 + self.d[1]) {
+                    Some(src) => {
+                        let mix = |d: u8, s: f32| (d as f32 + (s - d as f32) * a).round().clamp(0.0, 255.0) as u8;
+                        Color32::from_rgba_premultiplied(mix(dst.r(), src[0]), mix(dst.g(), src[1]), mix(dst.b(), src[2]), mix(dst.a(), src[3]))
+                    }
+                    None => dst,
+                };
+            }
+        }
+        let (bw, bh) = (bx1 - bx0, by1 - by0);
+        let mut part = Vec::with_capacity(bw * bh);
+        for y in by0..by1 {
+            part.extend_from_slice(&self.out.pixels[y * w + bx0..y * w + bx1]);
+        }
+        self.tex.set_partial([bx0, by0], egui::ColorImage::new([bw, bh], part), opts);
+        self.dirty = Some(match self.dirty {
+            Some(b) => [b[0].min(bx0), b[1].min(by0), b[2].max(bx1), b[3].max(by1)],
+            None => [bx0, by0, bx1, by1],
+        });
+    }
+
+    /// Bilinear sample of the base (premultiplied); `None` outside it.
+    fn sample(&self, x: f32, y: f32) -> Option<[f32; 4]> {
+        let (w, h) = (self.base.size[0], self.base.size[1]);
+        if x < 0.0 || y < 0.0 || x > w as f32 || y > h as f32 {
+            return None;
+        }
+        let (fx, fy) = ((x - 0.5).clamp(0.0, (w - 1) as f32), (y - 0.5).clamp(0.0, (h - 1) as f32));
+        let (x0, y0) = (fx as usize, fy as usize);
+        let (x1, y1) = ((x0 + 1).min(w - 1), (y0 + 1).min(h - 1));
+        let (tx, ty) = (fx - x0 as f32, fy - y0 as f32);
+        let px = |x: usize, y: usize| {
+            let c = self.base.pixels[y * w + x];
+            [c.r() as f32, c.g() as f32, c.b() as f32, c.a() as f32]
+        };
+        let (a, b, c, d) = (px(x0, y0), px(x1, y0), px(x0, y1), px(x1, y1));
+        Some(std::array::from_fn(|i| {
+            let top = a[i] + (b[i] - a[i]) * tx;
+            let bot = c[i] + (d[i] - c[i]) * tx;
+            top + (bot - top) * ty
+        }))
+    }
+}
+
 /// Maps between normalised frame coordinates and the screen.
 #[derive(Clone, Copy)]
 struct Map {
@@ -741,6 +919,9 @@ pub struct App {
     clone_source: Option<[f32; 2]>,
     clone_offset: Option<[f32; 2]>,
     clone_painting: bool,
+    /// The stroke being painted, drawn straight onto the canvas so the brush
+    /// keeps up; it stays up until the render with the stroke arrives.
+    clone_live: Option<CloneLive>,
     /// The next click on the photo chooses the source.
     clone_pick_source: bool,
     clone_size: f32,
@@ -862,6 +1043,7 @@ impl App {
             clone_source: None,
             clone_offset: None,
             clone_painting: false,
+            clone_live: None,
             clone_pick_source: false,
             clone_size: 0.35,
             clone_feather: 0.5,
@@ -1576,6 +1758,11 @@ impl App {
     }
 
     fn send_preview(&mut self, ctx: &egui::Context) {
+        // a clone stroke shows on the canvas as it's painted (`CloneLive`);
+        // the picture renders once, when it's done
+        if self.clone_painting {
+            return;
+        }
         let overlay = self.overlay_wanted(ctx);
         let Some(doc) = &self.doc else { return };
         let frame = self.render_frame();
@@ -3497,6 +3684,60 @@ impl App {
             photo: true,
         });
         self.clone_painting = true;
+        self.clone_live_start(ctx, at, offset);
+    }
+
+    /// The stroke is done: its live preview stays until the render with it shows.
+    fn clone_end(&mut self) {
+        self.clone_painting = false;
+        if let Some(l) = &mut self.clone_live
+            && l.until.is_none()
+        {
+            // `send_preview` sends it next, as the next generation
+            l.until = Some(self.generation + 1);
+        }
+    }
+
+    /// Texture pixels of a photo point, on the preview shown now.
+    fn clone_tex_px(&self, at: [f32; 2], size: [usize; 2]) -> [f32; 2] {
+        let n = self.to_frame(at);
+        let c = self.params.crop;
+        [(n[0] - c[0]) / (c[2] - c[0]) * size[0] as f32, (n[1] - c[1]) / (c[3] - c[1]) * size[1] as f32]
+    }
+
+    /// Set up the live preview of a stroke starting at `at` (a photo point).
+    fn clone_live_start(&mut self, ctx: &egui::Context, at: [f32; 2], offset: [f32; 2]) {
+        let Some(shown) = self.last_image.clone() else { return };
+        let size = shown.size;
+        let c = self.params.crop;
+        let long = (size[0] as f32 / (c[2] - c[0])).max(size[1] as f32 / (c[3] - c[1]));
+        let r = (brush_radius(self.clone_size) * long).max(0.5);
+        let p = self.clone_tex_px(at, size);
+        let q = self.clone_tex_px([at[0] + offset[0], at[1] + offset[1]], size);
+        let opts = tex_options(self.tex_true_px, self.prefs.pixel_view);
+        let mut live = match self.clone_live.take() {
+            // the last stroke hasn't rendered yet: paint over it, copying
+            // from the picture with it, as the render will
+            Some(mut l) if l.until.is_some_and(|g| self.shown_gen < g) && l.base.size == size => {
+                l.bake();
+                l
+            }
+            Some(mut l) if l.base.size == size => {
+                l.clear(&shown, opts);
+                l
+            }
+            _ => CloneLive::new(ctx, &shown, opts),
+        };
+        live.r = r;
+        live.hard = r * (1.0 - self.clone_feather.clamp(0.0, 1.0));
+        live.flow = self.clone_opacity.clamp(0.0, 1.0);
+        live.d = [q[0] - p[0], q[1] - p[1]];
+        live.carry = 0.0;
+        live.until = None;
+        self.clone_live = Some(live);
+        if let Some(l) = &mut self.clone_live {
+            l.dab_to(p, opts, true);
+        }
     }
 
     /// A click without a drag: a single dab, or choosing the source.
@@ -3508,7 +3749,7 @@ impl App {
             return;
         }
         self.clone_begin(o, ctx);
-        self.clone_painting = false;
+        self.clone_end();
     }
 
     /// Extends the stroke being painted, and draws the brush and source circles.
@@ -3524,9 +3765,23 @@ impl App {
                 if let Some(st) = self.params.retouch.last_mut() {
                     st.pts.push(n);
                 }
+                let opts = tex_options(self.tex_true_px, self.prefs.pixel_view);
+                if let Some(size) = self.clone_live.as_ref().map(|l| l.base.size) {
+                    let at = self.clone_tex_px(n, size);
+                    if let Some(l) = &mut self.clone_live {
+                        l.dab_to(at, opts, false);
+                    }
+                }
             }
             if !resp.dragged() || resp.drag_stopped() {
-                self.clone_painting = false;
+                self.clone_end();
+            }
+        }
+        // the stroke, until the render with it is up
+        if let Some(l) = &self.clone_live {
+            if self.clone_painting || l.until.is_some_and(|g| self.shown_gen < g) {
+                let uv = Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0));
+                ui.painter_at(clip).image(l.tex.id(), img, uv, Color32::WHITE);
             }
         }
 
@@ -8006,6 +8261,47 @@ mod tests {
         let painted = at(dst + vec2(30.0, 0.0));
         let below = at(dst + vec2(30.0, 120.0));
         assert!(painted.r() as i32 > below.r() as i32 + 60, "painted {painted:?} vs untouched {below:?}");
+    }
+
+    /// While a clone stroke is painted it shows on the canvas at once, with
+    /// no render in between; the render that follows looks the same.
+    #[test]
+    fn e2e_clone_stroke_shows_while_painting() {
+        let mut h = open_on("clone_live", Tab::Retouch);
+        let r = h.state().last_img_rect;
+        let (src, dst) = (r.lerp_inside(vec2(0.8, 0.3)), r.lerp_inside(vec2(0.2, 0.6)));
+        click(&mut h, src, egui::Modifiers::COMMAND);
+        settle(&mut h, rendered);
+        let to = dst + vec2(60.0, 0.0);
+        h.hover_at(dst);
+        h.step();
+        h.drag_at(dst);
+        h.step();
+        let gen0 = h.state().generation;
+        for k in 1..=12 {
+            h.hover_at(dst + (to - dst) * (k as f32 / 12.0));
+            h.step();
+        }
+        let pick = |im: &egui::ColorImage, p: Pos2| {
+            let u = ((p.x - r.left()) / r.width() * im.size[0] as f32) as usize;
+            let v = ((p.y - r.top()) / r.height() * im.size[1] as f32) as usize;
+            im.pixels[v * im.size[0] + u]
+        };
+        {
+            let a = h.state();
+            assert_eq!(a.generation, gen0, "no render while painting");
+            let live = a.clone_live.as_ref().expect("the stroke is drawn live");
+            let base = a.last_image.clone().unwrap();
+            let (painted, plain) = (pick(&live.out, dst + vec2(30.0, 0.0)), pick(&base, dst + vec2(30.0, 0.0)));
+            assert!(painted.r() as i32 > plain.r() as i32 + 60, "live {painted:?} vs before {plain:?}");
+            assert_eq!(pick(&live.out, dst + vec2(30.0, 120.0)).a(), 0, "nothing drawn off the stroke");
+        }
+        h.drop_at(to);
+        h.step();
+        settle(&mut h, |a| rendered(a) && a.clone_live.as_ref().and_then(|l| l.until).is_some_and(|g| a.shown_gen >= g));
+        let a = h.state();
+        let (live, im) = (pick(&a.clone_live.as_ref().unwrap().out, dst + vec2(30.0, 0.0)), pick(&a.last_image.clone().unwrap(), dst + vec2(30.0, 0.0)));
+        assert!((live.r() as i32 - im.r() as i32).abs() < 16 && (live.g() as i32 - im.g() as i32).abs() < 16, "live {live:?} vs rendered {im:?}");
     }
 
     #[test]

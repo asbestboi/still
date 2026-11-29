@@ -819,13 +819,19 @@ fn percentile_luma(img: &Img, q: f32) -> f32 {
 /// Rotate, flip, straighten and crop; also returns where the crop sits in the
 /// frame so masks can be mapped onto the result.
 fn geometry(src: &Img, p: &Params) -> (Img, crate::masks::Space) {
+    geometry_from(src, p, None)
+}
+
+/// `geometry`, given `retouched`: `src` with the photo's own retouching
+/// already painted on (the preview keeps it between renders).
+fn geometry_from(src: &Img, p: &Params, retouched: Option<&Img>) -> (Img, crate::masks::Space) {
     // the photo's own retouching goes first, so it turns with the photo
-    let retouched = p.retouch.iter().any(|s| s.photo).then(|| {
+    let painted = (retouched.is_none() && p.retouch.iter().any(|s| s.photo)).then(|| {
         let mut s = src.clone();
         crate::retouch::apply(&mut s, &p.retouch, true);
         s
     });
-    let mut img = rotate90(retouched.as_ref().unwrap_or(src), p.rotate % 4);
+    let mut img = rotate90(retouched.or(painted.as_ref()).unwrap_or(src), p.rotate % 4);
     if p.flip_h {
         img.px.par_chunks_mut(img.w).for_each(|row| row.reverse());
     }
@@ -1266,7 +1272,12 @@ fn both(a: Option<Vec<f32>>, b: Option<Vec<f32>>) -> Option<Vec<f32>> {
 }
 
 fn base(src: &Img, p: &Params, overlay: Option<usize>) -> Stage {
-    let (photo, space) = geometry(src, p);
+    base_from(src, p, overlay, None)
+}
+
+/// `base`, with the photo's own retouching already done (see `geometry_from`).
+fn base_from(src: &Img, p: &Params, overlay: Option<usize>, retouched: Option<&Img>) -> Stage {
+    let (photo, space) = geometry_from(src, p, retouched);
     // a transparent source stays transparent: its opacity is turned, cropped
     // and retouched along with the photo, and then acts like a cut-out
     let photo_alpha = src.alpha_img().map(|a| geometry(&a, p).0.px.iter().map(|p| p[0].clamp(0.0, 1.0)).collect::<Vec<f32>>());
@@ -1341,6 +1352,40 @@ pub struct StageCache {
     /// (source, noise reduction) → the cleaned source, which the stages
     /// above then start from. A few, so switching it off and on is instant.
     clean: Vec<(Arc<Img>, crate::denoise::Amounts, Arc<Img>)>,
+    /// (source, strokes) → the source with those clone strokes painted on:
+    /// all but the newest, so painting one more stroke (or changing the
+    /// newest) only paints that one.
+    retouch: Option<(Arc<Img>, Vec<crate::retouch::CloneStroke>, Arc<Img>)>,
+}
+
+/// The source with the photo's own clone strokes painted on, starting from
+/// the cached earlier strokes when they still match. `None` without any.
+fn retouched(src: &Arc<Img>, p: &Params, cache: &mut StageCache) -> Option<Arc<Img>> {
+    let strokes: Vec<_> = p.retouch.iter().filter(|s| s.photo).cloned().collect();
+    let n = strokes.len();
+    if n == 0 {
+        return None;
+    }
+    let (mut from, mut done) = (src.clone(), 0);
+    if let Some((s, k, img)) = &cache.retouch
+        && Arc::ptr_eq(s, src)
+        && k.len() <= n
+        && strokes.starts_with(k)
+    {
+        if k.len() == n {
+            return Some(img.clone());
+        }
+        (from, done) = (img.clone(), k.len());
+    }
+    if done < n - 1 {
+        let mut img = (*from).clone();
+        crate::retouch::apply(&mut img, &strokes[done..n - 1], true);
+        from = Arc::new(img);
+        cache.retouch = Some((src.clone(), strokes[..n - 1].to_vec(), from.clone()));
+    }
+    let mut img = (*from).clone();
+    crate::retouch::apply(&mut img, &strokes[n - 1..], true);
+    Some(Arc::new(img))
 }
 
 /// The source with its noise reduced, from the cache when it's there.
@@ -1414,7 +1459,8 @@ pub fn process_cached(src: &Arc<Img>, p: &Params, overlay: Option<usize>, cache:
     let stage = match hit {
         Some(i) => cache.slots[i].2.clone(),
         None => {
-            let stage = Arc::new(base(src, p, overlay));
+            let pre = retouched(src, p, cache);
+            let stage = Arc::new(base_from(src, p, overlay, pre.as_deref()));
             cache.slots.retain(|(s, _, _)| !Arc::ptr_eq(s, src));
             cache.slots.push((src.clone(), key, stage.clone()));
             if cache.slots.len() > 2 {
@@ -2409,6 +2455,31 @@ mod tests {
         // the border is capped, so the picture stays a sane size
         assert!(out.w <= 120 * 3 && out.h <= 80 * 3, "{} x {}", out.w, out.h);
         assert!(out.px.iter().all(|p| p.iter().all(|v| (0.0..=1.0).contains(v))), "every value is a real colour");
+    }
+
+    /// Painting strokes one after another, growing the newest, undoing and
+    /// redoing reuses the earlier strokes, and renders like from scratch.
+    #[test]
+    fn cached_retouching_matches_uncached() {
+        let src = Arc::new(gradient(80, 60));
+        let mut cache = StageCache::default();
+        let mut p = Params { rotate: 1, straighten: 3.0, ..Params::default() };
+        let stroke = |x: f32| crate::retouch::CloneStroke { pts: vec![[x, 0.5]], radius: 0.05, feather: 0.5, opacity: 0.8, offset: [0.1, 0.2], photo: true };
+        let check = |p: &Params, cache: &mut StageCache| {
+            assert_eq!(process_cached(&src, p, None, cache).img.px, process_ext(&src, p, None).img.px, "{} strokes", p.retouch.len());
+        };
+        for i in 0..4 {
+            p.retouch.push(stroke(0.2 + i as f32 * 0.15));
+            check(&p, &mut cache);
+            p.retouch.last_mut().unwrap().pts.push([0.3 + i as f32 * 0.15, 0.6]);
+            check(&p, &mut cache);
+        }
+        let last = p.retouch.pop().unwrap();
+        check(&p, &mut cache);
+        p.retouch.push(last);
+        check(&p, &mut cache);
+        p.retouch.remove(0);
+        check(&p, &mut cache);
     }
 
     #[test]
