@@ -38,10 +38,24 @@ jobs:
           install -m644 assets/icon-256.png AppDir/usr/share/icons/hicolor/256x256/apps/still.png
           wget -q https://github.com/linuxdeploy/linuxdeploy/releases/download/continuous/linuxdeploy-x86_64.AppImage
           chmod +x linuxdeploy-x86_64.AppImage
+          # winit loads these with dlopen at runtime, so linuxdeploy can't see them
+          # on its own; without them Still dies on systems that lack e.g.
+          # libxkbcommon-x11. (libX11, libxcb, libGL, libEGL, libwayland-client
+          # come from the system on purpose: they're on the AppImage excludelist.)
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq libxkbcommon0 libxkbcommon-x11-0 libxcursor1 libxrandr2 libxi6 libwayland-cursor0 libwayland-egl1
+          LIBS=()
+          for l in libxkbcommon.so.0 libxkbcommon-x11.so.0 libXcursor.so.1 libXrandr.so.2 libXi.so.6 libwayland-cursor.so.0 libwayland-egl.so.1; do
+            p=$(/sbin/ldconfig -p | awk -v l="$l" '$1 == l && /x86-64/ { print $NF; exit }')
+            [ -n "$p" ] || { echo "missing $l"; exit 1; }
+            LIBS+=(--library "$p")
+          done
           ./linuxdeploy-x86_64.AppImage --appdir AppDir \
             --desktop-file AppDir/usr/share/applications/still.desktop \
             --icon-file AppDir/usr/share/icons/hicolor/256x256/apps/still.png \
+            "${LIBS[@]}" \
             --output appimage
+          ls AppDir/usr/lib
           ls -la Still-x86_64.AppImage
       - uses: actions/upload-artifact@v4
         with:
