@@ -1,6 +1,6 @@
 # Maintainer: Adam Bauer <136122184+asbestboi@users.noreply.github.com>
 pkgname=still-editor-bin
-pkgver=0.7.2
+pkgver=0.7.3
 pkgrel=1
 pkgdesc='A quiet photo editor: tone, colour, film texture and restrained glitches (release build)'
 arch=('x86_64')
