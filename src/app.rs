@@ -8499,4 +8499,92 @@ mod tests {
         drag(&mut h, c, c - vec2(0.0, 80.0));
         assert!(h.state().horizon.unwrap().c[1] < 0.45);
     }
+
+    /// Renders the README screenshots into `assets/screenshots/` with Still's
+    /// own look (an empty settings folder, so no theme plugin is on).
+    /// `STILL_SHOWCASE` names a folder with `editor.jpg`, `adjust.jpg`,
+    /// `glitch.jpg` and a `photos/` folder of photos to browse.
+    /// Run: `STILL_SHOWCASE=dir cargo test --release showcase -- --ignored`
+    #[test]
+    #[ignore]
+    fn showcase() {
+        let src = PathBuf::from(std::env::var("STILL_SHOWCASE").expect("STILL_SHOWCASE"));
+        let cfg = temp_dir("showcase-config");
+        // SAFETY: the only test running (it's ignored unless asked for by name)
+        unsafe { std::env::set_var("XDG_CONFIG_HOME", &cfg) };
+        let out = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("assets/screenshots");
+        std::fs::create_dir_all(&out).unwrap();
+        let save = |h: &mut egui_kittest::Harness<'_, App>, name: &str| {
+            for _ in 0..20 {
+                h.step();
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+            let img = image::DynamicImage::ImageRgba8(h.render().unwrap()).to_rgb8();
+            let f = std::fs::File::create(out.join(name)).unwrap();
+            image::codecs::jpeg::JpegEncoder::new_with_quality(f, 90)
+                .encode_image(&img)
+                .unwrap();
+        };
+        let open = |photo: PathBuf, tab: Tab, preset: &str| {
+            let mut h = egui_kittest::Harness::builder()
+                .with_size(vec2(1440.0, 900.0))
+                .with_pixels_per_point(1.5)
+                .wgpu()
+                .build_eframe(move |cc| App::new(cc, Some(photo)));
+            settle(&mut h, |a| a.doc.is_some());
+            let look = h
+                .state()
+                .builtin
+                .iter()
+                .find(|(n, _)| n == preset)
+                .unwrap()
+                .1
+                .clone();
+            let a = h.state_mut();
+            a.params = a.params.with_look_from(&look);
+            a.tab = TABS.iter().position(|t| t.0 == tab).unwrap();
+            for _ in 0..10 {
+                h.step();
+            }
+            settle(&mut h, rendered);
+            h
+        };
+
+        // camera-style names and a plain folder, since the title bar and the
+        // Photos sidebar show them
+        let work = std::env::temp_dir().join("Photos").join("Highlands");
+        let _ = std::fs::remove_dir_all(&work);
+        std::fs::create_dir_all(&work).unwrap();
+        let copy = |from: &str, to: &str| {
+            let p = work.join(to);
+            std::fs::copy(src.join(from), &p).unwrap();
+            p
+        };
+        let mut h = open(copy("editor.jpg", "DSC_0412.jpg"), Tab::Presets, "Overcast");
+        save(&mut h, "presets.jpg");
+        let mut h = open(copy("adjust.jpg", "DSC_1187.jpg"), Tab::Adjust, "Matte");
+        save(&mut h, "adjust.jpg");
+        let mut h = open(copy("glitch.jpg", "DSC_2203.jpg"), Tab::Glitch, "Sorted");
+        save(&mut h, "glitch.jpg");
+
+        let _ = std::fs::remove_dir_all(&work);
+        std::fs::create_dir_all(&work).unwrap();
+        let mut names: Vec<_> = std::fs::read_dir(src.join("photos"))
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        names.sort();
+        for n in &names {
+            std::fs::copy(src.join("photos").join(n), work.join(n)).unwrap();
+        }
+        let first = work.join(&names[0]);
+        let mut h = open(first.clone(), Tab::Presets, "Original");
+        h.state_mut().photos = true;
+        h.state_mut().browse_open(work.clone(), Some(first));
+        for _ in 0..300 {
+            h.step();
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        save(&mut h, "photos.jpg");
+    }
 }
