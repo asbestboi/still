@@ -37,4 +37,5 @@ modules:
       - type: git
         url: https://github.com/asbestboi/still.git
         tag: v0.7.3
+        commit: ea06fcee505aa3424c1cceb15dc858d59ea81c15
       - cargo-sources.json
