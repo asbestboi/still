@@ -108,8 +108,22 @@ pub fn install_target() -> Option<PathBuf> {
     None
 }
 
+/// The package manager that installed this copy, if any. It updates Still,
+/// so Still then neither checks for updates nor replaces itself (Flathub
+/// requires that). A Linux binary under /usr comes from a distro package
+/// (pacman, the AUR); `install.sh` puts Still in ~/.local instead.
+pub fn package_manager() -> Option<&'static str> {
+    if std::env::var_os("FLATPAK_ID").is_some() {
+        return Some("Flatpak");
+    }
+    if cfg!(target_os = "linux") && std::env::current_exe().is_ok_and(|e| e.starts_with("/usr")) {
+        return Some("your package manager");
+    }
+    None
+}
+
 pub fn can_self_update() -> bool {
-    install_target().is_some() && asset_name().is_some()
+    package_manager().is_none() && install_target().is_some() && asset_name().is_some()
 }
 
 fn agent() -> ureq::Agent {

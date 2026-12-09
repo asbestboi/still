@@ -1,12 +1,12 @@
-#!/usr/bin/env xdg-open
 [Desktop Entry]
 Type=Application
 Name=Still
 GenericName=Photo Editor
-Comment=A quiet photo editor: tone, texture and restrained glitch
+Comment=Edit tone, colour and film texture, and add restrained glitches
 Exec=still %f
-Icon=still
+Icon=io.github.asbestboi.Still
 Terminal=false
-Categories=Graphics;Photography;RasterGraphics;
+Categories=Graphics;2DGraphics;RasterGraphics;Photography;
+Keywords=photo;raw;editor;film;grain;glitch;preset;
 MimeType=image/jpeg;image/png;image/gif;image/apng;image/tiff;image/webp;image/x-panasonic-rw2;image/x-canon-cr2;image/x-nikon-nef;image/x-sony-arw;image/x-adobe-dng;image/x-fuji-raf;
-StartupWMClass=still
+StartupWMClass=io.github.asbestboi.Still

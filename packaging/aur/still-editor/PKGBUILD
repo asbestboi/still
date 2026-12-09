@@ -1,0 +1,41 @@
+# Maintainer: Adam Bauer <136122184+asbestboi@users.noreply.github.com>
+pkgname=still-editor
+pkgver=0.7.2
+pkgrel=1
+pkgdesc='A quiet photo editor: tone, colour, film texture and restrained glitches'
+arch=('x86_64' 'aarch64')
+url='https://github.com/asbestboi/still'
+license=('GPL-3.0-or-later')
+# winit and the renderer load the X11, Wayland and GL libraries at runtime
+depends=('gcc-libs' 'glibc' 'hicolor-icon-theme' 'libglvnd' 'libx11' 'libxcursor' 'libxi'
+         'libxkbcommon' 'libxkbcommon-x11' 'libxrandr' 'wayland' 'xdg-desktop-portal')
+makedepends=('cargo')
+# the AUR package `still` (a Wayland screen-freeze tool) also installs /usr/bin/still
+conflicts=('still' 'still-editor-bin')
+# makepkg's LTO flags turn ring's C code into GCC bitcode that Rust's linker can't read
+options=('!lto' '!debug')
+source=("$pkgname-$pkgver.tar.gz::$url/archive/refs/tags/v$pkgver.tar.gz")
+sha256sums=('SKIP')
+
+prepare() {
+  cd "still-$pkgver"
+  export RUSTUP_TOOLCHAIN=stable
+  cargo fetch --locked --target "$(rustc --print host-tuple)"
+}
+
+build() {
+  cd "still-$pkgver"
+  export RUSTUP_TOOLCHAIN=stable
+  export CARGO_TARGET_DIR=target
+  cargo build --frozen --release
+}
+
+package() {
+  cd "still-$pkgver"
+  local id=io.github.asbestboi.Still
+  install -Dm755 target/release/still "$pkgdir/usr/bin/still"
+  install -Dm644 "packaging/linux/$id.desktop" "$pkgdir/usr/share/applications/$id.desktop"
+  install -Dm644 "packaging/linux/$id.metainfo.xml" "$pkgdir/usr/share/metainfo/$id.metainfo.xml"
+  install -Dm644 assets/icon-256.png "$pkgdir/usr/share/icons/hicolor/256x256/apps/$id.png"
+  install -Dm644 README.md "$pkgdir/usr/share/doc/$pkgname/README.md"
+}

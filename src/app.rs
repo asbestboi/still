@@ -1123,7 +1123,7 @@ impl App {
             rx,
         };
         app.apply_prefs();
-        if app.prefs.check_updates && !cfg!(test) {
+        if app.prefs.check_updates && crate::update::package_manager().is_none() && !cfg!(test) {
             app.check_updates(&cc.egui_ctx, false);
         }
         if let Some(p) = initial {
@@ -7264,7 +7264,8 @@ impl App {
                             k::caption(ui, "On: the next photo opens with your current preset and adjustments, handy for a series. Off: every photo starts clean.");
                             ui.add_space(12.0);
 
-                            if cfg!(target_os = "linux") {
+                            // the Flatpak only gets an X11 (XWayland) window, so there is nothing to choose
+                            if cfg!(target_os = "linux") && std::env::var_os("FLATPAK_ID").is_none() {
                                 group(ui, "System");
                                 k::switch_row(ui, "Native Wayland", &mut self.prefs.native_wayland);
                                 k::caption(ui, "Off (default): Still runs through XWayland, so you can drag photos onto the window. On: native Wayland, but drag and drop won't work. Applies after a restart.");
@@ -7336,36 +7337,41 @@ impl App {
                             ui.add_space(12.0);
 
                             group(ui, "Updates");
-                            k::switch_row(ui, "Check for Updates", &mut self.prefs.check_updates);
-                            k::caption(ui, "When Still starts, it asks GitHub whether a newer version is out and tells you.");
-                            k::switch_row(ui, "Install Updates Automatically", &mut self.prefs.auto_update);
-                            k::caption(ui, if crate::update::can_self_update() {
-                                "A new version downloads in the background and replaces this one; it starts the next time you open Still."
+                            if let Some(pm) = crate::update::package_manager() {
+                                k::caption(ui, &format!("Still {} was installed with {pm}, so {pm} updates it.", crate::update::CURRENT));
+                                ui.add_space(12.0);
                             } else {
-                                "This copy was built from source, so it can't replace itself: you'll get a notice and a link to the download instead."
-                            });
-                            ui.horizontal(|ui| {
-                                let busy = matches!(self.update, Upd::Checking | Upd::Downloading(..));
-                                if k::button(ui, "Check Now", Btn::Secondary, !busy).clicked() {
-                                    check_now = true;
+                                k::switch_row(ui, "Check for Updates", &mut self.prefs.check_updates);
+                                k::caption(ui, "When Still starts, it asks GitHub whether a newer version is out and tells you.");
+                                k::switch_row(ui, "Install Updates Automatically", &mut self.prefs.auto_update);
+                                k::caption(ui, if crate::update::can_self_update() {
+                                    "A new version downloads in the background and replaces this one; it starts the next time you open Still."
+                                } else {
+                                    "This copy was built from source, so it can't replace itself: you'll get a notice and a link to the download instead."
+                                });
+                                ui.horizontal(|ui| {
+                                    let busy = matches!(self.update, Upd::Checking | Upd::Downloading(..));
+                                    if k::button(ui, "Check Now", Btn::Secondary, !busy).clicked() {
+                                        check_now = true;
+                                    }
+                                    let status = match &self.update {
+                                        Upd::Checking => "Checking…".to_string(),
+                                        Upd::UpToDate => format!("Still {} is the latest version.", crate::update::CURRENT),
+                                        Upd::Available(r) => format!("Still {} is available.", r.version),
+                                        Upd::Downloading(r, f) => format!("Downloading {}… {:.0}%", r.version, f * 100.0),
+                                        Upd::Ready(r, _) => format!("Still {} is installed; restart to use it.", r.version),
+                                        Upd::Failed(e) => e.clone(),
+                                        Upd::Idle => String::new(),
+                                    };
+                                    ui.label(egui::RichText::new(status).size(12.0).color(k::LABEL2));
+                                });
+                                if let Upd::Available(r) = &self.update
+                                    && k::button(ui, "Show Update", Btn::Plain, true).clicked()
+                                {
+                                    show_update = Some(r.clone());
                                 }
-                                let status = match &self.update {
-                                    Upd::Checking => "Checking…".to_string(),
-                                    Upd::UpToDate => format!("Still {} is the latest version.", crate::update::CURRENT),
-                                    Upd::Available(r) => format!("Still {} is available.", r.version),
-                                    Upd::Downloading(r, f) => format!("Downloading {}… {:.0}%", r.version, f * 100.0),
-                                    Upd::Ready(r, _) => format!("Still {} is installed; restart to use it.", r.version),
-                                    Upd::Failed(e) => e.clone(),
-                                    Upd::Idle => String::new(),
-                                };
-                                ui.label(egui::RichText::new(status).size(12.0).color(k::LABEL2));
-                            });
-                            if let Upd::Available(r) = &self.update
-                                && k::button(ui, "Show Update", Btn::Plain, true).clicked()
-                            {
-                                show_update = Some(r.clone());
+                                ui.add_space(12.0);
                             }
-                            ui.add_space(12.0);
 
                             group(ui, "About");
                             k::caption(ui, &format!("Still {} · settings in {}", env!("CARGO_PKG_VERSION"), io::config_dir().display()));

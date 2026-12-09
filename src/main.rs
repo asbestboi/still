@@ -49,6 +49,16 @@ fn render_cli(args: &[String]) -> Result<(), String> {
 }
 
 fn main() -> eframe::Result<()> {
+    // In Flatpak, XDG_DATA_HOME is the sandbox's own folder, so a photo moved
+    // to the Trash would go to a Trash that no file manager shows. Use the
+    // real one in the home folder (Still's Flatpak can read and write home).
+    if std::env::var_os("FLATPAK_ID").is_some() {
+        let host = std::env::var_os("HOST_XDG_DATA_HOME").map(std::path::PathBuf::from);
+        if let Some(d) = host.or_else(|| std::env::var_os("HOME").map(|h| std::path::PathBuf::from(h).join(".local/share"))) {
+            // SAFETY: no other thread runs yet
+            unsafe { std::env::set_var("XDG_DATA_HOME", d) };
+        }
+    }
     let args: Vec<String> = std::env::args().skip(1).collect();
     if args.first().map(|a| a == "--render").unwrap_or(false) {
         if let Err(e) = render_cli(&args[1..]) {
@@ -67,7 +77,7 @@ fn main() -> eframe::Result<()> {
     let mut options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title("Still")
-            .with_app_id("still")
+            .with_app_id("io.github.asbestboi.Still")
             .with_inner_size([1440.0, 920.0])
             .with_min_inner_size([960.0, 640.0])
             .with_drag_and_drop(true)

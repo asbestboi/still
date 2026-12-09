@@ -1,0 +1,40 @@
+# Flatpak manifest for Flathub. Build and run it locally with:
+#   flatpak run org.flatpak.Builder --user --install --force-clean build-dir packaging/flatpak/io.github.asbestboi.Still.yml
+# After Cargo.lock changes, run packaging/flatpak/cargo-sources.py.
+id: io.github.asbestboi.Still
+runtime: org.freedesktop.Platform
+runtime-version: '26.08'
+sdk: org.freedesktop.Sdk
+sdk-extensions:
+  - org.freedesktop.Sdk.Extension.rust-stable
+command: still
+finish-args:
+  # Still runs through XWayland on purpose: winit receives dropped files only on X11
+  - --share=ipc
+  - --socket=x11
+  - --device=dri
+  # installing plugins from GitHub
+  - --share=network
+  # the Photos browser marks photos by renaming them and moves photos to the
+  # Trash, and dropped files arrive as plain paths: these need real file access
+  - --filesystem=home
+  - --filesystem=/run/media
+build-options:
+  append-path: /usr/lib/sdk/rust-stable/bin
+  env:
+    CARGO_HOME: /run/build/still/cargo
+    CARGO_NET_OFFLINE: 'true'
+modules:
+  - name: still
+    buildsystem: simple
+    build-commands:
+      - cargo --offline build --release --locked
+      - install -Dm755 target/release/still /app/bin/still
+      - install -Dm644 packaging/linux/io.github.asbestboi.Still.desktop /app/share/applications/io.github.asbestboi.Still.desktop
+      - install -Dm644 packaging/linux/io.github.asbestboi.Still.metainfo.xml /app/share/metainfo/io.github.asbestboi.Still.metainfo.xml
+      - install -Dm644 assets/icon-256.png /app/share/icons/hicolor/256x256/apps/io.github.asbestboi.Still.png
+    sources:
+      - type: git
+        url: https://github.com/asbestboi/still.git
+        tag: v0.7.2
+      - cargo-sources.json

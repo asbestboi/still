@@ -239,6 +239,9 @@ fn system_font_dirs() -> Vec<PathBuf> {
     } else {
         v.push("/usr/share/fonts".into());
         v.push("/usr/local/share/fonts".into());
+        // the computer's own fonts, as Flatpak shows them inside the sandbox
+        v.push("/run/host/fonts".into());
+        v.push("/run/host/user-fonts".into());
         if let Some(h) = env("HOME") {
             v.push(h.join(".local/share/fonts"));
             v.push(h.join(".fonts"));

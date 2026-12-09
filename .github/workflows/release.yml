@@ -1,4 +1,5 @@
-# Builds Still for Linux (AppImage), Windows (.exe) and macOS (.dmg).
+# Builds Still for Linux (AppImage, a plain binary tarball and an Arch
+# package), Windows (.exe) and macOS (.dmg).
 # Push a tag like v0.2.0 to publish them as a GitHub release;
 # run it by hand from the Actions tab to just get the files as artifacts.
 name: Release
@@ -32,10 +33,11 @@ jobs:
           APPIMAGE_EXTRACT_AND_RUN: "1"
           OUTPUT: Still-x86_64.AppImage
         run: |
-          mkdir -p AppDir/usr/bin AppDir/usr/share/applications AppDir/usr/share/icons/hicolor/256x256/apps
-          install -m755 target/release/still AppDir/usr/bin/still
-          install -m644 still.desktop AppDir/usr/share/applications/still.desktop
-          install -m644 assets/icon-256.png AppDir/usr/share/icons/hicolor/256x256/apps/still.png
+          ID=io.github.asbestboi.Still
+          install -Dm755 target/release/still AppDir/usr/bin/still
+          install -Dm644 packaging/linux/$ID.desktop AppDir/usr/share/applications/$ID.desktop
+          install -Dm644 packaging/linux/$ID.metainfo.xml AppDir/usr/share/metainfo/$ID.appdata.xml
+          install -Dm644 assets/icon-256.png AppDir/usr/share/icons/hicolor/256x256/apps/$ID.png
           wget -q https://github.com/linuxdeploy/linuxdeploy/releases/download/continuous/linuxdeploy-x86_64.AppImage
           chmod +x linuxdeploy-x86_64.AppImage
           # winit loads these with dlopen at runtime, so linuxdeploy can't see them
@@ -51,16 +53,55 @@ jobs:
             LIBS+=(--library "$p")
           done
           ./linuxdeploy-x86_64.AppImage --appdir AppDir \
-            --desktop-file AppDir/usr/share/applications/still.desktop \
-            --icon-file AppDir/usr/share/icons/hicolor/256x256/apps/still.png \
+            --desktop-file AppDir/usr/share/applications/$ID.desktop \
+            --icon-file AppDir/usr/share/icons/hicolor/256x256/apps/$ID.png \
             "${LIBS[@]}" \
             --output appimage
           ls AppDir/usr/lib
           ls -la Still-x86_64.AppImage
+      - name: Package binary tarball
+        # for the AUR's still-editor-bin and anyone who wants the plain binary
+        run: |
+          ID=io.github.asbestboi.Still
+          mkdir Still
+          install -m755 target/release/still Still/still
+          install -m644 packaging/linux/$ID.desktop packaging/linux/$ID.metainfo.xml LICENSE README.md Still/
+          install -m644 assets/icon-256.png Still/$ID.png
+          tar czf Still-x86_64-linux.tar.gz Still
       - uses: actions/upload-artifact@v4
         with:
           name: linux
-          path: Still-x86_64.AppImage
+          path: |
+            Still-x86_64.AppImage
+            Still-x86_64-linux.tar.gz
+
+  arch:
+    name: Arch package
+    runs-on: ubuntu-latest
+    container: archlinux:base-devel
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build with makepkg
+        # the same PKGBUILD as the AUR's still-editor, built from this checkout
+        run: |
+          pacman -Syu --noconfirm --needed git
+          VERSION=$(grep -m1 '^version' Cargo.toml | cut -d'"' -f2)
+          useradd -m builder
+          echo 'builder ALL=(ALL) NOPASSWD: ALL' > /etc/sudoers.d/builder
+          mkdir /build
+          cp packaging/aur/still-editor/PKGBUILD /build/
+          sed -i "s/^pkgver=.*/pkgver=$VERSION/" /build/PKGBUILD
+          git config --global --add safe.directory "$PWD"
+          git archive --prefix="still-$VERSION/" -o "/build/still-editor-$VERSION.tar.gz" HEAD
+          chown -R builder /build
+          cd /build
+          sudo -u builder makepkg --syncdeps --noconfirm
+          ls -la *.pkg.tar.zst
+          mv still-editor-*.pkg.tar.zst "$GITHUB_WORKSPACE/"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: arch
+          path: still-editor-*.pkg.tar.zst
 
   windows:
     name: Windows exe
@@ -157,7 +198,7 @@ jobs:
 
   release:
     name: Publish release
-    needs: [linux, windows, macos]
+    needs: [linux, arch, windows, macos]
     if: startsWith(github.ref, 'refs/tags/')
     runs-on: ubuntu-latest
     steps:
@@ -170,9 +211,12 @@ jobs:
           generate_release_notes: true
           body: |
             **Linux:** download `Still-x86_64.AppImage`, make it executable (`chmod +x Still-x86_64.AppImage`) and run it.
+            **Arch Linux:** copy the link of the `still-editor-….pkg.tar.zst` file below and run `sudo pacman -U <link>`.
             **Windows:** download `Still-windows-x64.exe` and run it. Windows SmartScreen may warn about an unsigned app; choose *More info → Run anyway*.
             **macOS** (Apple Silicon and Intel, macOS 11+): open `Still-macos.dmg` and drag Still into Applications. The app isn't notarized, so the first time macOS will refuse to open it: go to *System Settings → Privacy & Security* and click *Open Anyway* (or run `xattr -dr com.apple.quarantine /Applications/Still.app`).
           files: |
             Still-x86_64.AppImage
+            Still-x86_64-linux.tar.gz
+            still-editor-*.pkg.tar.zst
             Still-windows-x64.exe
             Still-macos.dmg

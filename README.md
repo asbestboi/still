@@ -19,6 +19,7 @@ Still edits tone, colour and film texture, and adds a few restrained glitches.
 Get the latest build from **Releases**:
 
 - **Linux:** `Still-x86_64.AppImage`. Run `chmod +x Still-x86_64.AppImage`, then run the file.
+- **Arch Linux:** copy the link of the `still-editor-….pkg.tar.zst` file in the release, then run `sudo pacman -U <link>`. Pacman does not update this package. Install the next release the same way.
 - **Windows:** `Still-windows-x64.exe`. The app has no code signature, so SmartScreen can show a warning. Choose *More info → Run anyway*.
 - **macOS** (Apple Silicon and Intel, macOS 11+): `Still-macos.dmg`. Open it and drag Still into Applications. The app is not notarized, so macOS blocks the first start. Open *System Settings → Privacy & Security* and click *Open Anyway*. You can also run `xattr -dr com.apple.quarantine /Applications/Still.app`.
 
@@ -50,7 +51,7 @@ still --render "Overcast" in.RW2 out.tif   # render with a preset, without a win
 - **Animations:** GIF, animated WebP and APNG open with all their frames. The edit applies to each frame, and **Export → GIF** writes the full animation.
 - **Projects:** **Save** (Ctrl+S) writes the photo and the full edit to a `.still` file.
 - **Export:** JPEG, PNG/TIFF (8 or 16 bits), WebP and GIF. Still keeps EXIF data and the colour profile and adds `-edited` to the file name.
-- **Updates:** Still checks GitHub for a new release when it starts. It can also install updates automatically.
+- **Updates:** Still checks GitHub for a new release when it starts. It can also install updates automatically. A copy from Flatpak or a Linux package does not check: the package manager updates it.
 
 Click the number on a slider to type a value, also a value outside the slider's range. The preview and the export use the same render.
 
@@ -132,3 +133,7 @@ Still keeps its settings, presets and the Recent list in `~/.config/still/settin
 The interface font is Adwaita Sans, under the SIL Open Font License (`assets/fonts/OFL.txt`).
 
 The screenshots use photos from Unsplash. The photographers are Andrew Ridley, Linh Nguyen, Kevin Young, Steve Carter, Danka & Peter, Wolfgang Lutz, Christian Joudrey, Anders Jildén, Andrew Coelho and Samuel Scrimshaw. To render them again, run the ignored `showcase` test (see `src/app.rs`).
+
+## License
+
+Still is free software under the GNU General Public License, version 3 or later. See [`LICENSE`](LICENSE). Copyright 2026 Adam Bauer.
