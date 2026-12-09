@@ -84,15 +84,15 @@ jobs:
       - name: Build with makepkg
         # the same PKGBUILD as the AUR's still-editor, built from this checkout
         run: |
-          pacman -Syu --noconfirm --needed git
+          pacman -Syu --noconfirm
           VERSION=$(grep -m1 '^version' Cargo.toml | cut -d'"' -f2)
           useradd -m builder
           echo 'builder ALL=(ALL) NOPASSWD: ALL' > /etc/sudoers.d/builder
           mkdir /build
           cp packaging/aur/still-editor/PKGBUILD /build/
           sed -i "s/^pkgver=.*/pkgver=$VERSION/" /build/PKGBUILD
-          git config --global --add safe.directory "$PWD"
-          git archive --prefix="still-$VERSION/" -o "/build/still-editor-$VERSION.tar.gz" HEAD
+          # the checkout has no .git here (git isn't in the image yet when it runs)
+          tar czf "/build/still-editor-$VERSION.tar.gz" --exclude=./.git --transform "s,^\.,still-$VERSION," .
           chown -R builder /build
           cd /build
           sudo -u builder makepkg --syncdeps --noconfirm
