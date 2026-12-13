@@ -355,6 +355,36 @@ impl Browser {
 // App state
 // ---------------------------------------------------------------------------
 
+/// What the Adjust, Effects and Glitch tabs edit ("Apply To").
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+enum Target {
+    /// The whole photo's own settings.
+    #[default]
+    Photo,
+    /// Mask i's own settings.
+    Mask(usize),
+    /// Layer i's own settings.
+    Layer(usize),
+}
+
+impl Target {
+    /// Follow mask `i` to its new place (None: it's gone, back to the photo).
+    fn remap_mask(self, f: impl Fn(usize) -> Option<usize>) -> Target {
+        match self {
+            Target::Mask(i) => f(i).map(Target::Mask).unwrap_or(Target::Photo),
+            t => t,
+        }
+    }
+
+    /// The same for layer `i`.
+    fn remap_layer(self, f: impl Fn(usize) -> Option<usize>) -> Target {
+        match self {
+            Target::Layer(i) => f(i).map(Target::Layer).unwrap_or(Target::Photo),
+            t => t,
+        }
+    }
+}
+
 #[derive(PartialEq, Clone, Copy)]
 enum Tab {
     Presets,
@@ -882,9 +912,8 @@ pub struct App {
     last_image: Option<Arc<egui::ColorImage>>,
     last_img_rect: Rect,
     mask_sel: Option<usize>,
-    /// "Apply To" in the Adjust, Effects and Glitch tabs: None edits the whole
-    /// photo, Some(i) mask i's own settings.
-    target: Option<usize>,
+    /// "Apply To" in the Adjust, Effects and Glitch tabs.
+    target: Target,
     /// Sliders whose change is hidden from the preview (see [`Hider`]).
     hidden: HashSet<String>,
     /// The search in Settings, and whether its field should take the keyboard.
@@ -1028,7 +1057,7 @@ impl App {
             last_image: None,
             last_img_rect: Rect::NOTHING,
             mask_sel: None,
-            target: None,
+            target: Target::Photo,
             hidden: HashSet::new(),
             search: String::new(),
             search_focus: false,
@@ -1634,7 +1663,7 @@ impl App {
                     self.loading = None;
                     self.photos = false;
                     self.hidden.clear();
-                    self.target = None;
+                    self.target = Target::Photo;
                     self.orig_true_px = doc.preview.w as u32 == doc.full.width();
                     self.orig_tex = Some(ctx.load_texture("original", to_color_image(&doc.preview), tex_options(self.orig_true_px, self.prefs.pixel_view)));
                     // an animation starts playing
@@ -2073,8 +2102,7 @@ impl App {
                 && !self.params.layers[i].locked
                 && ctx.input(|inp| inp.key_pressed(Key::Delete) || inp.key_pressed(Key::Backspace))
             {
-                self.params.layers.remove(i);
-                self.layer_sel = None;
+                self.remove_layer(i);
             }
             // arrow keys nudge the selected layer by a screen pixel (Shift: ten)
             if TABS[self.tab].0 == Tab::Layers
@@ -4372,6 +4400,14 @@ macro_rules! reset {
 /// Leave the slider `key` (see [`Hider`]) out of `p`. False when there was
 /// nothing to leave out, so the key can go.
 fn hide_in(p: &mut Params, key: &str) -> bool {
+    if let Some((layer, rest)) = key.strip_prefix('#').and_then(|r| r.split_once('.')) {
+        let Some(l) = layer.parse::<usize>().ok().and_then(|i| p.layers.get_mut(i)) else { return false };
+        return match rest.split_once('.') {
+            Some(("adj", f)) => l.adj.reset_field(f),
+            Some(("fx", f)) => l.fx.reset_field(f),
+            _ => false,
+        };
+    }
     let Some((mask, rest)) = key.strip_prefix('@').and_then(|r| r.split_once('.')) else {
         return p.reset_field(key);
     };
@@ -4386,16 +4422,20 @@ fn hide_in(p: &mut Params, key: &str) -> bool {
 /// Hands out the eye on each slider: a change whose eye is off is left out
 /// of the preview (never the export), to see the photo without it. Keys are
 /// field names, "@3.adj.contrast" for mask 3's adjustments and "@3.fx.grain"
-/// for its effects.
+/// for its effects, and "#3.adj.contrast" and so on for layer 3's.
 struct Hider<'a> {
     keys: &'a mut HashSet<String>,
     prefix: String,
 }
 
 impl<'a> Hider<'a> {
-    /// `part` is "adj" or "fx": which of a mask's settings the sliders edit.
-    fn new(keys: &'a mut HashSet<String>, mask: Option<usize>, part: &str) -> Self {
-        let prefix = mask.map(|i| format!("@{i}.{part}.")).unwrap_or_default();
+    /// `part` is "adj" or "fx": which of a mask's or layer's settings the sliders edit.
+    fn new(keys: &'a mut HashSet<String>, target: Target, part: &str) -> Self {
+        let prefix = match target {
+            Target::Photo => String::new(),
+            Target::Mask(i) => format!("@{i}.{part}."),
+            Target::Layer(i) => format!("#{i}.{part}."),
+        };
         Hider { keys, prefix }
     }
 
@@ -4423,25 +4463,24 @@ macro_rules! eye {
     };
 }
 
-/// Run a tab's controls on the whole photo's settings, or on mask `target`'s own.
+/// Run a tab's controls on the whole photo's settings, or on a mask's or layer's own.
 fn with_target(
     ui: &mut Ui,
     params: &mut Params,
-    target: Option<usize>,
+    target: Target,
     hidden: &mut HashSet<String>,
     clip: &mut Option<u32>,
     f: fn(&mut Ui, &mut Params, &mut Hider, &mut Option<u32>),
 ) {
     let h = &mut Hider::new(hidden, target, "fx");
-    match target {
-        Some(i) => {
-            let fx = &mut params.masks[i].fx;
-            let mut q = fx.params();
-            f(ui, &mut q, h, clip);
-            *fx = pipeline::MaskFx::read(&q);
-        }
-        None => f(ui, params, h, clip),
-    }
+    let fx = match target {
+        Target::Mask(i) => &mut params.masks[i].fx,
+        Target::Layer(i) => &mut params.layers[i].fx,
+        Target::Photo => return f(ui, params, h, clip),
+    };
+    let mut q = fx.params();
+    f(ui, &mut q, h, clip);
+    *fx = pipeline::MaskFx::read(&q);
 }
 
 /// The Adjust tab for the whole photo.
@@ -4920,26 +4959,48 @@ impl App {
         let target = self.apply_to(ui, "adjust_to", "adjustments");
         let h = &mut Hider::new(&mut self.hidden, target, "adj");
         match target {
-            Some(i) => local_ui(ui, &mut self.params.masks[i].adj, h),
-            None => adjust_ui(ui, &mut self.params, h),
+            Target::Mask(i) => local_ui(ui, &mut self.params.masks[i].adj, h),
+            Target::Layer(i) => local_ui(ui, &mut self.params.layers[i].adj, h),
+            Target::Photo => adjust_ui(ui, &mut self.params, h),
         }
     }
 
-    /// "Apply To": edit the whole photo's settings, or one mask's own. The
-    /// choice is shared by the Adjust, Effects and Glitch tabs.
-    fn apply_to(&mut self, ui: &mut Ui, id: &str, what: &str) -> Option<usize> {
+    /// "Apply To": edit the whole photo's settings, or one mask's or layer's
+    /// own. The choice is shared by the Adjust, Effects and Glitch tabs.
+    fn apply_to(&mut self, ui: &mut Ui, id: &str, what: &str) -> Target {
         let masks = &self.params.masks;
-        self.target = self.target.filter(|i| *i < masks.len());
+        let layers = &self.params.layers;
+        self.target = match self.target {
+            Target::Mask(i) if i >= masks.len() => Target::Photo,
+            Target::Layer(i) if i >= layers.len() => Target::Photo,
+            t => t,
+        };
         let mut choice = self.target;
-        let shown = choice.map(|i| masks[i].name.clone()).unwrap_or_else(|| "Whole Photo".into());
+        let shown = short_name(&match choice {
+            Target::Photo => "Whole Photo".to_string(),
+            Target::Mask(i) => masks[i].name.clone(),
+            Target::Layer(i) => layer_name(&layers[i]),
+        });
         let row = ui.horizontal(|ui| {
             ui.set_min_height(30.0);
             let label = ui.label(egui::RichText::new("Apply To").color(k::LABEL2).size(13.0));
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 let combo = egui::ComboBox::from_id_salt(id).selected_text(shown).width(170.0).show_ui(ui, |ui| {
-                    ui.selectable_value(&mut choice, None, "Whole Photo");
+                    ui.selectable_value(&mut choice, Target::Photo, "Whole Photo");
+                    if !masks.is_empty() {
+                        ui.separator();
+                        ui.label(egui::RichText::new("Masks").color(k::LABEL3).size(11.0));
+                    }
                     for (i, m) in masks.iter().enumerate() {
-                        ui.selectable_value(&mut choice, Some(i), &m.name);
+                        ui.selectable_value(&mut choice, Target::Mask(i), short_name(&m.name));
+                    }
+                    if !layers.is_empty() {
+                        ui.separator();
+                        ui.label(egui::RichText::new("Layers").color(k::LABEL3).size(11.0));
+                    }
+                    // top of the stack first, as in the Layers tab
+                    for (i, l) in layers.iter().enumerate().rev() {
+                        ui.selectable_value(&mut choice, Target::Layer(i), short_name(&layer_name(l)));
                     }
                 });
                 let _ = combo.response.labelled_by(label.id);
@@ -4947,34 +5008,49 @@ impl App {
         });
         k::found(ui, row.response.rect, "Apply To");
         self.target = choice;
-        match choice {
-            None if masks.is_empty() => {
-                k::caption(ui, &format!("To give part of the photo its own {what}, add a mask in the Masks tab first."));
-            }
-            None => k::caption(ui, &format!("Choose a mask to give that part of the photo its own {what}.")),
-            Some(i) => {
-                // a tinted card, so it's clear these sliders aren't the whole photo's
-                let m = &masks[i];
-                let col = label_color(m.color).unwrap_or(k::ACCENT);
-                egui::Frame::NONE
-                    .fill(col.gamma_multiply(0.14))
-                    .stroke(Stroke::new(1.0, col.gamma_multiply(0.5)))
-                    .corner_radius(CornerRadius::same(10))
-                    .inner_margin(egui::Margin::symmetric(10, 7))
-                    .show(ui, |ui| {
-                        ui.set_width(ui.available_width());
-                        ui.horizontal(|ui| {
-                            let (r, _) = ui.allocate_exact_size(vec2(10.0, 14.0), Sense::hover());
-                            ui.painter().circle_filled(r.center(), 4.0, col);
-                            ui.label(egui::RichText::new(format!("Editing {}", m.name)).font(k::font_semibold(13.0)));
-                        });
-                        let note = if m.enabled {
-                            format!("These {what} only show inside this mask, on top of the whole photo's. Set Apply To back to Whole Photo to edit the rest.")
-                        } else {
-                            format!("This mask is hidden, so its {what} don't show right now.")
-                        };
-                        k::caption(ui, &note);
+        let card = |ui: &mut Ui, col: Color32, name: &str, note: &str| {
+            // a tinted card, so it's clear these sliders aren't the whole photo's
+            egui::Frame::NONE
+                .fill(col.gamma_multiply(0.14))
+                .stroke(Stroke::new(1.0, col.gamma_multiply(0.5)))
+                .corner_radius(CornerRadius::same(10))
+                .inner_margin(egui::Margin::symmetric(10, 7))
+                .show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.horizontal(|ui| {
+                        let (r, _) = ui.allocate_exact_size(vec2(10.0, 14.0), Sense::hover());
+                        ui.painter().circle_filled(r.center(), 4.0, col);
+                        // long names are cut to fit: a wider line would push the sidebar out of the window
+                        ui.add(egui::Label::new(egui::RichText::new(format!("Editing {name}")).font(k::font_semibold(13.0))).truncate())
+                            .on_hover_text(name);
                     });
+                    k::caption(ui, note);
+                });
+        };
+        match choice {
+            Target::Photo if masks.is_empty() && layers.is_empty() => {
+                k::caption(ui, &format!("To give part of the photo its own {what}, add a mask in the Masks tab first. Layers can have their own {what} too."));
+            }
+            Target::Photo => k::caption(ui, &format!("Choose a mask or a layer to give it its own {what}.")),
+            Target::Mask(i) => {
+                let m = &masks[i];
+                let note = if m.enabled {
+                    format!("These {what} only show inside this mask, on top of the whole photo's. Set Apply To back to Whole Photo to edit the rest.")
+                } else {
+                    format!("This mask is hidden, so its {what} don't show right now.")
+                };
+                card(ui, label_color(m.color).unwrap_or(k::ACCENT), &m.name, &note);
+            }
+            Target::Layer(i) => {
+                let l = &layers[i];
+                let note = if !l.visible {
+                    format!("This layer is hidden, so its {what} don't show right now.")
+                } else if l.graded && (l.behind || self.params.shown_layers()[i].graded) {
+                    format!("These {what} change only this layer. The photo's own look still goes over it too (Apply Preset to Layer is on).")
+                } else {
+                    format!("These {what} change only this layer, which sits on top of the finished photo.")
+                };
+                card(ui, label_color(l.color).unwrap_or(k::ACCENT), &layer_name(l), &note);
             }
         }
         ui.add_space(8.0);
@@ -5717,6 +5793,10 @@ impl App {
         if let Some(s) = self.layer_sel {
             self.layer_sel = order.iter().position(|&o| o == s);
         }
+        if order.iter().enumerate().any(|(n, &o)| n != o) {
+            self.target = self.target.remap_layer(|t| order.iter().position(|&o| o == t));
+            self.hidden.retain(|k| !k.starts_with('#'));
+        }
 
         enum Act {
             Select(usize),
@@ -5968,6 +6048,37 @@ impl App {
             ui.painter().text(pos2(r.right() - 10.0, r.center().y), Align2::RIGHT_CENTER, "Background", k::font(11.0), k::LABEL3);
         });
         let next_id = self.params.layer_groups.iter().map(|g| g.id).max().unwrap_or(0) + 1;
+        // Apply To follows its layer through restacking (hidden sliders are keyed by position)
+        let restack = matches!(
+            act,
+            Some(Act::Duplicate(_) | Act::Up(_) | Act::Down(_) | Act::Delete(_) | Act::Move(..) | Act::GroupDelete(_))
+        );
+        self.target = match act {
+            Some(Act::Duplicate(i)) => self.target.remap_layer(|t| Some(if t > i { t + 1 } else { t })),
+            Some(Act::Up(i)) => self.target.remap_layer(|t| Some(if t == i { i + 1 } else if t == i + 1 { i } else { t })),
+            Some(Act::Down(i)) => self.target.remap_layer(|t| Some(if t == i { i - 1 } else if t == i - 1 { i } else { t })),
+            Some(Act::Delete(i)) => self.target.remap_layer(|t| if t == i { None } else if t > i { Some(t - 1) } else { Some(t) }),
+            Some(Act::Move(from, above, _)) => {
+                let len = self.params.layers.len();
+                self.target.remap_layer(|t| {
+                    let mut at = above.map(|a| a + 1).unwrap_or(0);
+                    if at > from {
+                        at -= 1;
+                    }
+                    let at = at.min(len - 1);
+                    if t == from {
+                        return Some(at);
+                    }
+                    let t = if t > from { t - 1 } else { t };
+                    Some(if t >= at { t + 1 } else { t })
+                })
+            }
+            Some(Act::GroupDelete(_)) => self.target.remap_layer(|_| None),
+            _ => self.target,
+        };
+        if restack {
+            self.hidden.retain(|k| !k.starts_with('#'));
+        }
         let layers = &mut self.params.layers;
         let lgroups = &mut self.params.layer_groups;
         match act {
@@ -6065,6 +6176,10 @@ impl App {
         if let Some(s) = self.layer_sel {
             self.layer_sel = order.iter().position(|&o| o == s);
         }
+        if order.iter().enumerate().any(|(n, &o)| n != o) {
+            self.target = self.target.remap_layer(|t| order.iter().position(|&o| o == t));
+            self.hidden.retain(|k| !k.starts_with('#'));
+        }
         if n > 0 {
             k::caption(ui, "Drag layers in the list to restack them. Right-click a layer to lock it or put it in a group.");
         }
@@ -6090,6 +6205,15 @@ impl App {
         let mut fit = None;
         let mut stretch_full = false;
         let has_cutout = self.params.masks.iter().any(|m| m.enabled && m.transparent);
+        // A layer with Apply Preset on still skips the preset when it's stacked
+        // above one that has it off: the list order wins (layers::on_top_from).
+        let preset_skipped_for: Option<String> = {
+            let shown = self.params.shown_layers();
+            let l = &self.params.layers[i];
+            (l.graded && !l.behind && !shown[i].graded)
+                .then(|| crate::layers::on_top_from(&shown).map(|at| layer_name(&self.params.layers[at])))
+                .flatten()
+        };
         if self.warp_mode == 2 && !self.params.layers[i].warp.has_mesh() {
             self.params.layers[i].warp.set_grid(3, 3);
         }
@@ -6098,7 +6222,7 @@ impl App {
         let l = &mut self.params.layers[i];
         let prefs = &mut self.prefs;
         let d = Layer::default();
-        if k::section(ui, "Blending", l.opacity < 1.0 || l.blend != Blend::Normal || !l.graded || l.behind, |ui| {
+        if k::section(ui, "Blending", l.opacity < 1.0 || l.blend != Blend::Normal || !l.graded || l.behind || preset_skipped_for.is_some(), |ui| {
             k::slider(ui, "Opacity", &mut l.opacity, 0.0..=1.0, 1.0, Fmt::Amount);
             ui.add_space(2.0);
             let w = ui.available_width();
@@ -6117,6 +6241,10 @@ impl App {
             ui.add_space(2.0);
             k::switch_row(ui, "Apply Preset to Layer", &mut l.graded);
             k::caption(ui, "On: the layer is graded with the photo. Off: it sits on top of the finished edit, good for light leaks and textures (try Screen).");
+            if let Some(name) = &preset_skipped_for {
+                ui.add_space(2.0);
+                k::caption(ui, &format!("Skipped here: this layer is stacked above \"{name}\", which has it off, so it's drawn on top of the finished edit too. Move it below \"{name}\" to grade it."));
+            }
             ui.add_space(4.0);
             k::switch_row(ui, "Behind Photo", &mut l.behind);
             if l.behind && !has_cutout {
@@ -6216,6 +6344,27 @@ impl App {
         }) {
             l.crop = crate::layers::FULL;
         }
+        let l = &mut self.params.layers[i];
+        let mut open_in = None;
+        if k::section(ui, "Adjust, Effects & Glitch", l.has_look(), |ui| {
+            k::caption(ui, "Give this layer its own exposure, colour, effects and glitches. They change only the layer, not the photo under it.");
+            ui.add_space(4.0);
+            ui.horizontal(|ui| {
+                for (label, tab) in [("Adjust", Tab::Adjust), ("Effects", Tab::Effects), ("Glitch", Tab::Glitch)] {
+                    if k::button(ui, label, Btn::Secondary, true).on_hover_text(format!("Open the {label} tab with Apply To set to this layer")).clicked() {
+                        open_in = Some(tab);
+                    }
+                }
+            });
+            ui.add_space(4.0);
+        }) {
+            l.adj = Default::default();
+            l.fx = Default::default();
+        }
+        if let Some(tab) = open_in {
+            self.target = Target::Layer(i);
+            self.tab = TABS.iter().position(|t| t.0 == tab).unwrap_or(self.tab);
+        }
         if (self.prefs.magnet, self.prefs.magnet_pivot) != magnet_before {
             self.persist();
         }
@@ -6227,9 +6376,17 @@ impl App {
         }
         ui.add_space(4.0);
         if k::button(ui, "Delete Layer", Btn::Plain, true).clicked() {
-            self.params.layers.remove(i);
-            self.layer_sel = None;
+            self.remove_layer(i);
         }
+    }
+
+    /// Delete layer `i`, keeping Apply To on the same layer (or the whole photo).
+    fn remove_layer(&mut self, i: usize) {
+        self.params.layers.remove(i);
+        self.layer_sel = None;
+        self.target = self.target.remap_layer(|t| if t == i { None } else if t > i { Some(t - 1) } else { Some(t) });
+        // hidden sliders of layers are keyed by position
+        self.hidden.retain(|k| !k.starts_with('#'));
     }
 
     fn add_mask(&mut self, kind: u8) {
@@ -6257,7 +6414,7 @@ impl App {
     fn remove_mask(&mut self, i: usize) {
         self.params.masks.remove(i);
         self.mask_sel = None;
-        self.target = self.target.and_then(|t| if t == i { None } else if t > i { Some(t - 1) } else { Some(t) });
+        self.target = self.target.remap_mask(|t| if t == i { None } else if t > i { Some(t - 1) } else { Some(t) });
         // hidden sliders of masks are keyed by position
         self.hidden.retain(|k| !k.starts_with('@'));
     }
@@ -6423,18 +6580,18 @@ impl App {
                 m.name = format!("{} copy", m.name);
                 masks.insert(i + 1, m);
                 self.mask_sel = Some(i + 1);
-                self.target = self.target.map(|t| if t > i { t + 1 } else { t });
+                self.target = self.target.remap_mask(|t| Some(if t > i { t + 1 } else { t }));
             }
             Some(Act::Invert(i)) => masks[i].invert = !masks[i].invert,
             Some(Act::Up(i)) => {
                 masks.swap(i, i - 1);
                 self.mask_sel = Some(i - 1);
-                self.target = self.target.map(|t| if t == i { i - 1 } else if t == i - 1 { i } else { t });
+                self.target = self.target.remap_mask(|t| Some(if t == i { i - 1 } else if t == i - 1 { i } else { t }));
             }
             Some(Act::Down(i)) => {
                 masks.swap(i, i + 1);
                 self.mask_sel = Some(i + 1);
-                self.target = self.target.map(|t| if t == i { i + 1 } else if t == i + 1 { i } else { t });
+                self.target = self.target.remap_mask(|t| Some(if t == i { i + 1 } else if t == i + 1 { i } else { t }));
             }
             Some(Act::Delete(i)) => self.remove_mask(i),
             Some(Act::Rename(i)) => self.renaming = Some((Rename::Mask(i), masks[i].name.clone(), true)),
@@ -6600,7 +6757,7 @@ impl App {
 
         let a = &mut m.adj;
         let adj_before = a.clone();
-        let h = &mut Hider::new(&mut self.hidden, Some(i), "adj");
+        let h = &mut Hider::new(&mut self.hidden, Target::Mask(i), "adj");
         let mut open_in = None;
         let reset_adj = k::section(ui, "Adjustments", !a.is_identity(), |ui| {
             eye!(h, ui, a.exposure, "Exposure", -2.0..=2.0, 0.0, Fmt::Ev);
@@ -6636,7 +6793,7 @@ impl App {
             self.overlay_hold = false;
         }
         if let Some(tab) = open_in {
-            self.target = Some(i);
+            self.target = Target::Mask(i);
             self.tab = TABS.iter().position(|t| t.0 == tab).unwrap_or(self.tab);
             self.overlay_hold = false;
         }
@@ -7133,9 +7290,9 @@ impl App {
                 };
                 if !blocked.is_empty() {
                     msg = format!("{msg}. {blocked}");
-                } else if tab == Tab::Adjust && self.target.is_some() && [place.label, place.section].contains(&"Noise Reduction") {
+                } else if tab == Tab::Adjust && self.target != Target::Photo && [place.label, place.section].contains(&"Noise Reduction") {
                     // a mask's own Adjust has no noise reduction: it is the whole photo's
-                    self.target = None;
+                    self.target = Target::Photo;
                     msg = format!("{msg}. Apply To is now Whole Photo");
                 }
                 k::find(ctx, place.section, place.label);
@@ -7481,6 +7638,17 @@ const LABELS: [(&str, u32); 7] = [
 
 fn label_rgb(c: u8) -> Option<u32> {
     (c as usize).checked_sub(1).and_then(|i| LABELS.get(i)).map(|l| l.1)
+}
+
+/// A name cut short for a menu, so a long file name can't widen the sidebar.
+fn short_name(name: &str) -> String {
+    const MAX: usize = 22;
+    if name.chars().count() <= MAX { name.to_string() } else { format!("{}…", name.chars().take(MAX - 1).collect::<String>().trim_end()) }
+}
+
+/// A layer's name as menus show it.
+fn layer_name(l: &Layer) -> String {
+    if l.name.trim().is_empty() { "Layer".into() } else { l.name.clone() }
 }
 
 fn label_color(c: u8) -> Option<Color32> {
@@ -8322,7 +8490,7 @@ mod tests {
         h.state_mut().tab = TABS.iter().position(|t| t.0 == Tab::Effects).unwrap();
         settle(&mut h, |a| a.tex_frame == Frame::Output && rendered(a));
         h.state_mut().add_mask(1);
-        h.state_mut().target = Some(0);
+        h.state_mut().target = Target::Mask(0);
         h.state_mut().params.masks[0].fx.vignette = 0.5;
         h.step();
         h.step();
@@ -8346,8 +8514,67 @@ mod tests {
         // deleting the mask puts Apply To back on the whole photo
         h.state_mut().remove_mask(0);
         h.step();
-        assert_eq!(h.state().target, None);
+        assert_eq!(h.state().target, Target::Photo);
         assert!(h.state().hidden.is_empty());
+    }
+
+    #[test]
+    fn e2e_apply_to_gives_a_layer_its_own_settings() {
+        use egui_kittest::kittest::Queryable;
+        let mut h = open_with_layer("layerlook");
+        h.state_mut().tab = TABS.iter().position(|t| t.0 == Tab::Adjust).unwrap();
+        h.state_mut().target = Target::Layer(0);
+        h.step();
+        h.step();
+        // the card says what's being edited
+        assert!(h.query_by_label_contains("Editing ").is_some());
+        // the sliders edit the layer: its eye hides the layer's exposure, not the photo's
+        h.state_mut().params.layers[0].adj.exposure = 1.0;
+        h.step();
+        h.step();
+        h.get_by_label("Hide Exposure").click();
+        h.step();
+        h.step();
+        assert!(h.state().hidden.contains("#0.adj.exposure"), "{:?}", h.state().hidden);
+        settle(&mut h, |a| a.last_sent.as_ref().is_some_and(|s| s.0.layers[0].adj.exposure == 0.0));
+        assert_eq!(h.state().params.exposure, 0.0);
+        assert_eq!(h.state().params.layers[0].adj.exposure, 1.0);
+        // Effects shares the choice
+        h.state_mut().tab = TABS.iter().position(|t| t.0 == Tab::Effects).unwrap();
+        h.state_mut().params.layers[0].fx.vignette = 0.5;
+        h.step();
+        h.step();
+        h.get_by_label("Hide Vignette").click();
+        h.step();
+        h.step();
+        assert!(h.state().hidden.contains("#0.fx.vignette"));
+        assert_eq!(h.state().params.vignette, 0.0);
+        // deleting the layer puts Apply To back on the whole photo
+        h.state_mut().remove_layer(0);
+        h.step();
+        assert_eq!(h.state().target, Target::Photo);
+        assert!(!h.state().hidden.iter().any(|k| k.starts_with('#')));
+    }
+
+    #[test]
+    fn e2e_a_long_layer_name_keeps_the_sidebar() {
+        // a long name once widened the Apply To card until the sidebar fell out of the window
+        let dir = temp_dir("longname");
+        let photo = test_photo(&dir);
+        let layer = dir.join(format!("{}.png", "a_very_long_layer_file_name_".repeat(6)));
+        std::fs::copy(test_layer_png(&dir), &layer).unwrap();
+        let mut h = egui_kittest::Harness::builder().with_size(vec2(1400.0, 900.0)).build_eframe(move |cc| App::new(cc, Some(photo)));
+        settle(&mut h, |a| a.doc.is_some());
+        h.state_mut().load_layers(vec![layer], &egui::Context::default());
+        settle(&mut h, |a| !a.params.layers.is_empty());
+        h.state_mut().tab = TABS.iter().position(|t| t.0 == Tab::Adjust).unwrap();
+        h.state_mut().target = Target::Layer(0);
+        for _ in 0..10 {
+            h.step();
+        }
+        let canvas = h.state().last_img_rect;
+        assert!(canvas.right() < 1400.0 - 250.0, "the canvas took the sidebar's place: {canvas:?}");
+        assert!(short_name(&"x".repeat(40)).chars().count() <= 22);
     }
 
     #[test]
@@ -8391,7 +8618,7 @@ mod tests {
         assert_eq!(preset_of(&h.state().params).denoise_luma, 0.0);
         // and the search finds it, even from a mask's own Adjust, which lacks it
         h.state_mut().add_mask(1);
-        h.state_mut().target = Some(0);
+        h.state_mut().target = Target::Mask(0);
         h.step();
         // (Luminance is still hidden from above, so its eye offers to show it)
         assert!(h.query_by_label("Show Luminance").is_none());
@@ -8401,7 +8628,7 @@ mod tests {
         h.state_mut().go_to(place, &ctx);
         h.step();
         assert!(TABS[h.state().tab].0 == Tab::Adjust);
-        assert_eq!(h.state().target, None);
+        assert_eq!(h.state().target, Target::Photo);
         assert!(h.state().toast.as_ref().is_some_and(|t| t.0.contains("Whole Photo")), "{:?}", h.state().toast);
         assert!(h.query_by_label("Show Luminance").is_some());
     }

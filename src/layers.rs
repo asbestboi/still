@@ -115,6 +115,12 @@ pub struct Layer {
     /// of its width and height, as it shows on the canvas. The rest is cut away, and
     /// what stays keeps its place on the canvas.
     pub crop: [f32; 4],
+    /// The layer's own Adjust settings, applied to its pixels before it is placed.
+    #[serde(skip_serializing_if = "crate::masks::Local::is_identity")]
+    pub adj: crate::masks::Local,
+    /// The layer's own Effects and Glitch settings, the same way.
+    #[serde(skip_serializing_if = "crate::pipeline::MaskFx::is_default")]
+    pub fx: crate::pipeline::MaskFx,
 }
 
 /// Bends a layer: first the mesh moves points within the layer, then the
@@ -326,6 +332,8 @@ impl Default for Layer {
             warp: Warp::default(),
             text: None,
             crop: FULL,
+            adj: Default::default(),
+            fx: Default::default(),
         }
     }
 }
@@ -334,6 +342,11 @@ impl Default for Layer {
 pub const FULL: [f32; 4] = [0.0, 0.0, 1.0, 1.0];
 
 impl Layer {
+    /// Does the layer have its own adjustments, effects or glitches?
+    pub fn has_look(&self) -> bool {
+        !self.adj.is_identity() || self.fx.has_glow() || self.fx.has_effects() || self.fx.has_glitch()
+    }
+
     /// The crop, kept in order and at least a sliver wide.
     pub fn crop_rect(&self) -> [f32; 4] {
         let c = self.crop;
@@ -512,9 +525,89 @@ fn source(path: &str) -> Option<Arc<Source>> {
     STORE.lock().ok().and_then(|s| s.get(path).cloned())
 }
 
+/// Layers' own looks, already applied: (source, look, level it started from) → result.
+type Looked = (Arc<Source>, String, usize, Arc<Source>);
+static LOOKED: LazyLock<Mutex<Vec<Looked>>> = LazyLock::new(|| Mutex::new(Vec::new()));
+/// How many looked sources stay around (a few layers, preview and export sizes).
+const LOOKED_KEEP: usize = 8;
+
+/// `src` with the layer's own adjustments, effects and glitches applied,
+/// worked out at the coarsest level that is at least `want` pixels wide (so a
+/// small layer in the preview stays quick). Sizes in the effects are relative
+/// to the layer itself, so they look the same at every level.
+fn looked(l: &Layer, src: &Arc<Source>, want: f32) -> Arc<Source> {
+    if !l.has_look() {
+        return src.clone();
+    }
+    let k = src.levels.iter().rposition(|v| v.w as f32 >= want).unwrap_or(0);
+    let look = serde_json::to_string(&(&l.adj, &l.fx)).unwrap_or_default();
+    if let Ok(mut c) = LOOKED.lock()
+        && let Some(i) = c.iter().position(|(s, lk, kk, _)| Arc::ptr_eq(s, src) && *kk == k && *lk == look)
+    {
+        let e = c.remove(i);
+        let out = e.3.clone();
+        c.push(e);
+        return out;
+    }
+    let lev = &src.levels[k];
+    // premultiplied 16-bit → straight colour in 0..1, keeping the opacity aside
+    let mut img = Img::new(lev.w, lev.h);
+    let alpha: Vec<u16> = lev.px.iter().map(|p| p[3]).collect();
+    img.px.par_iter_mut().zip(lev.px.par_iter()).for_each(|(o, p)| {
+        let a = p[3] as f32;
+        if a > 0.0 {
+            *o = [p[0] as f32 / a, p[1] as f32 / a, p[2] as f32 / a].map(|v| v.clamp(0.0, 1.0));
+        }
+    });
+    crate::pipeline::layer_look(&mut img, &l.adj, &l.fx);
+    let px: Vec<[u16; 4]> = img
+        .px
+        .par_iter()
+        .zip(alpha.par_iter())
+        .map(|(c, &a)| {
+            let af = a as f32;
+            let q = |v: f32| (v.clamp(0.0, 1.0) * af).round() as u16;
+            [q(c[0]), q(c[1]), q(c[2]), a]
+        })
+        .collect();
+    let mut levels = vec![Level { w: lev.w, h: lev.h, px }];
+    while levels.last().map(|v| v.w.max(v.h) > 48).unwrap_or(false) {
+        let next = levels.last().unwrap().half();
+        levels.push(next);
+    }
+    let out = Arc::new(Source { levels });
+    if let Ok(mut c) = LOOKED.lock() {
+        c.push((src.clone(), look, k, out.clone()));
+        if c.len() > LOOKED_KEEP {
+            c.remove(0);
+        }
+    }
+    out
+}
+
 // ---------------------------------------------------------------------------
 // Compositing
 // ---------------------------------------------------------------------------
+
+/// Where the stack leaves the photo's look: the lowest shown layer (in front
+/// of the photo) that has Apply Preset to Layer off. That layer and every one
+/// above it are drawn on top of the finished edit, so the list order holds;
+/// a layer up there skips the preset even with the switch on. `None` when
+/// every shown layer is graded.
+pub fn on_top_from(layers: &[Layer]) -> Option<usize> {
+    layers.iter().position(|l| l.visible && !l.behind && l.opacity > 0.001 && !l.graded)
+}
+
+/// The layers as they draw: those above [`on_top_from`] lose their grading.
+pub fn as_drawn(layers: &mut [Layer]) {
+    if let Some(at) = on_top_from(layers) {
+        for l in &mut layers[at..] {
+            if !l.behind {
+                l.graded = false;
+            }
+        }
+    }
+}
 
 fn drawn(layers: &[Layer], graded: bool, behind: bool) -> impl Iterator<Item = &Layer> {
     layers.iter().filter(move |l| l.visible && l.graded == graded && l.behind == behind && l.opacity > 0.001)
@@ -586,7 +679,7 @@ fn put(base: &mut [f32; 3], crow: Option<&mut f32>, t: [f32; 4], a: f32, blend: 
     }
 }
 
-fn draw(img: &mut Img, cover: Option<&mut [f32]>, l: &Layer, src: &Source, sp: &Space) {
+fn draw(img: &mut Img, cover: Option<&mut [f32]>, l: &Layer, src: &Arc<Source>, sp: &Space) {
     if !l.warp.is_identity() {
         return draw_warped(img, cover, l, src, sp);
     }
@@ -609,6 +702,7 @@ fn draw(img: &mut Img, cover: Option<&mut [f32]>, l: &Layer, src: &Source, sp: &
         return;
     }
     // the coarsest level that still has at least one texel per output pixel
+    let src = looked(l, src, lw * 0.98);
     let lev = src.levels.iter().rev().find(|v| v.w as f32 >= lw * 0.98).unwrap_or(&src.levels[0]);
     let (opacity, blend, flip, w) = (l.opacity.clamp(0.0, 1.0), l.blend, l.flip, img.w);
     let crop = l.crop_rect();
@@ -658,7 +752,7 @@ struct Tri {
 
 /// A layer bent by its perspective quad and mesh: drawn as a fine mesh of
 /// triangles, each mapping its part of the source.
-fn draw_warped(img: &mut Img, cover: Option<&mut [f32]>, l: &Layer, src: &Source, sp: &Space) {
+fn draw_warped(img: &mut Img, cover: Option<&mut [f32]>, l: &Layer, src: &Arc<Source>, sp: &Space) {
     let long = sp.long();
     let (lw, lh) = l.size(long);
     if lw < 0.5 || lh < 0.5 || !lw.is_finite() || !lh.is_finite() {
@@ -725,6 +819,7 @@ fn draw_warped(img: &mut Img, cover: Option<&mut [f32]>, l: &Layer, src: &Source
     let q = l.warp.quad();
     let len = |a: [f32; 2], b: [f32; 2]| ((a[0] - b[0]).powi(2) + (a[1] - b[1]).powi(2)).sqrt();
     let stretch = len(q[0], q[1]).max(len(q[3], q[2])).max(1.0);
+    let src = looked(l, src, lw * stretch * 0.98);
     let lev = src.levels.iter().rev().find(|v| v.w as f32 >= lw * stretch * 0.98).unwrap_or(&src.levels[0]);
     let (opacity, blend, flip, w) = (l.opacity.clamp(0.0, 1.0), l.blend, l.flip, img.w);
     let (crop, cropped) = (l.crop_rect(), l.is_cropped());
@@ -845,6 +940,47 @@ mod tests {
         let mut img3 = Img { w: 200, h: 100, px: vec![[0.5; 3]; 200 * 100], alpha: None };
         composite(&mut img3, &[l], false, &sp, None);
         assert_eq!(img3.px[50 * 200 + 60], [0.5, 0.5, 0.5]);
+    }
+
+    #[test]
+    fn a_layer_has_its_own_look() {
+        register("test://grey", &solid(40, 40, [128, 128, 128, 255]));
+        let sp = Space { fw: 100.0, fh: 100.0, ox: 0.0, oy: 0.0 };
+        let plain = Layer { path: "test://grey".into(), aspect: 1.0, scale: 0.4, ..Layer::default() };
+        let draw_one = |l: &Layer| {
+            let mut img = Img { w: 100, h: 100, px: vec![[0.2; 3]; 100 * 100], alpha: None };
+            composite(&mut img, std::slice::from_ref(l), true, &sp, None);
+            img
+        };
+        let before = draw_one(&plain).px[50 * 100 + 50];
+        // brighter and warmer: only the layer changes, the picture around it doesn't
+        let mut warm = plain.clone();
+        warm.adj.exposure = 1.0;
+        warm.adj.temperature = 0.8;
+        let img = draw_one(&warm);
+        let after = img.px[50 * 100 + 50];
+        assert!(after[0] > before[0] + 0.1, "{before:?} -> {after:?}");
+        assert!(after[0] > after[2], "warmer: {after:?}");
+        assert_eq!(img.px[5 * 100 + 5], [0.2; 3], "the picture outside the layer is untouched");
+        // its own effects too: a strong vignette darkens the layer's corners, not its centre
+        let mut vig = plain.clone();
+        vig.fx.vignette = 1.0;
+        let img = draw_one(&vig);
+        let (mid, corner) = (img.px[50 * 100 + 50][0], img.px[32 * 100 + 32][0]);
+        assert!(corner < mid - 0.05, "corner {corner} vs middle {mid}");
+        // and the untouched layer still draws as before
+        assert_eq!(draw_one(&plain).px[50 * 100 + 50], before);
+    }
+
+    #[test]
+    fn a_layer_look_survives_a_save() {
+        let mut l = Layer { path: "x".into(), ..Layer::default() };
+        let plain = serde_json::to_string(&l).unwrap();
+        assert!(!plain.contains("\"adj\"") && !plain.contains("\"fx\""), "no look, nothing saved: {plain}");
+        l.adj.saturation = -0.5;
+        l.fx.grain = 0.3;
+        let back: Layer = serde_json::from_str(&serde_json::to_string(&l).unwrap()).unwrap();
+        assert_eq!(back, l);
     }
 
     #[test]

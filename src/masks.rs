@@ -738,6 +738,12 @@ fn adjust_area(img: &mut Img, l: &Local, a: &[f32], u: f32) {
     }
 }
 
+/// Adjustments over the whole picture (a layer's own).
+pub fn adjust_all(img: &mut Img, l: &Local, u: f32) {
+    let a = vec![1.0; img.w * img.h];
+    adjust_area(img, l, &a, u);
+}
+
 /// Apply every enabled mask in order. Each mask's area is judged on `img`
 /// as earlier masks left it.
 pub fn apply(img: &mut Img, masks: &[Mask], sp: &Space, u: f32, overlay: Option<usize>) -> Applied {

@@ -62,7 +62,7 @@ pub static PLACES: &[Place] = places![
     "Export My Presets…", Tab("Presets"), "Share Presets", "share presets send export";
 
     // --- Adjust ----------------------------------------------------------------
-    "Apply To", Tab("Adjust"), "", "mask local only part region selection different per mask adjustments";
+    "Apply To", Tab("Adjust"), "", "mask layer local only part region selection different per mask per layer adjustments colour color effects";
     "Exposure", Tab("Adjust"), "Light", "brightness brighter darker lighten darken ev";
     "Contrast", Tab("Adjust"), "Light", "punch flat";
     "Highlights", Tab("Adjust"), "Light", "bright areas recover sky";

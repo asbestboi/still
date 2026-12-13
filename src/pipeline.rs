@@ -501,10 +501,14 @@ impl Params {
         a.any().then_some(a)
     }
 
-    /// The layers as they render: members of a hidden group count as hidden.
+    /// The layers as they render: members of a hidden group count as hidden,
+    /// and layers stacked above one that skips the preset skip it too, so
+    /// the list order is the drawing order (see `layers::on_top_from`).
     pub fn shown_layers(&self) -> std::borrow::Cow<'_, [crate::layers::Layer]> {
+        use crate::layers::{as_drawn, on_top_from};
         let hidden: Vec<u32> = self.layer_groups.iter().filter(|g| !g.visible).map(|g| g.id).collect();
-        if hidden.is_empty() {
+        let regrade = |v: &[crate::layers::Layer]| on_top_from(v).is_some_and(|at| v[at..].iter().any(|l| l.graded && !l.behind));
+        if hidden.is_empty() && !regrade(&self.layers) {
             return std::borrow::Cow::Borrowed(&self.layers);
         }
         let mut v = self.layers.clone();
@@ -513,6 +517,7 @@ impl Params {
                 l.visible = false;
             }
         }
+        as_drawn(&mut v);
         std::borrow::Cow::Owned(v)
     }
 }
@@ -1536,6 +1541,31 @@ fn finish(
     Rendered { img, overlay, alpha }
 }
 
+/// A layer's own look, on its straight (not premultiplied) display colours:
+/// its adjustments, then its glow and the rest of its effects and glitches.
+/// Sizes are relative to the layer, so they look alike at any resolution.
+pub(crate) fn layer_look(img: &mut Img, adj: &crate::masks::Local, fx: &MaskFx) {
+    let u = img.unit();
+    if !adj.is_identity() {
+        crate::masks::adjust_all(img, adj, u);
+    }
+    let p = fx.params();
+    if has_glow(&p) {
+        img.px.par_iter_mut().for_each(|px| *px = px.map(to_linear));
+        if let Some(g) = glow(img, &p, u) {
+            img.px.par_iter_mut().zip(g.px.par_iter()).for_each(|(px, g)| {
+                for c in 0..3 {
+                    px[c] += g[c];
+                }
+            });
+        }
+        img.px.par_iter_mut().for_each(|px| *px = px.map(|v| to_srgb(v).clamp(0.0, 1.0)));
+    }
+    if has_late_effects(&p) || has_glitch(&p) {
+        effects(img, &p, u);
+    }
+}
+
 /// The Effects and Glitch tabs after the glow: resolution, glitches,
 /// channel shifts, texture and vignette.
 fn effects(img: &mut Img, p: &Params, u: f32) {
@@ -2403,6 +2433,25 @@ mod tests {
         let r = process_ext(&src, &plain, None);
         assert!(r.alpha.is_none());
         assert_eq!(r.img.px[50 * 200 + 20], process(&src, &Params::default()).px[50 * 200 + 20]);
+    }
+
+    /// The list order is the drawing order: a graded layer stacked above one
+    /// that skips the preset is drawn over it (and skips the preset too).
+    #[test]
+    fn a_graded_layer_above_an_ungraded_one_covers_it() {
+        use crate::layers::Layer;
+        let red = solid_layer("pipeline-order-red", [255, 0, 0, 255]);
+        let blue = solid_layer("pipeline-order-blue", [0, 0, 255, 255]);
+        let src = Img { w: 64, h: 64, px: vec![[0.5, 0.5, 0.5]; 64 * 64], alpha: None };
+        let under = Layer { path: red, aspect: 1.0, scale: 1.0, graded: false, ..Default::default() };
+        let over = Layer { path: blue, aspect: 1.0, scale: 1.0, graded: true, ..Default::default() };
+        let mut p = Params { layers: vec![under.clone(), over.clone()], ..Params::default() };
+        let px = process(&src, &p).px[32 * 64 + 32];
+        assert!(px[2] > 0.9 && px[0] < 0.1, "the upper (graded) layer shows: {px:?}");
+        // and the other way round
+        p.layers = vec![over, under];
+        let px = process(&src, &p).px[32 * 64 + 32];
+        assert!(px[0] > 0.9 && px[2] < 0.1, "the upper (ungraded) layer shows: {px:?}");
     }
 
     fn gradient(w: usize, h: usize) -> Img {

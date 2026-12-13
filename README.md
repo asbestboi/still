@@ -42,7 +42,7 @@ still --render "Overcast" in.RW2 out.tif   # render with a preset, without a win
 - **Adjust:** exposure, contrast, highlights, shadows, whites, blacks, fade, white balance, saturation, vibrance, B&W, split toning and sharpness.
 - **Noise reduction:** Still measures the noise in each photo. The same settings clean a night photo at ISO 25600 and leave a clean daylight photo almost unchanged.
 - **Masks:** object selection, linear and radial gradients, a brush, and luminance or colour ranges. Each mask has its own adjustments, effects and glitches. **Make Transparent** makes the area of a mask transparent.
-- **Layers:** add photos and text over the photo. Move, scale, turn, crop and group layers, with nine blend modes. Perspective and mesh handles bend a layer.
+- **Layers:** add photos and text over the photo. Move, scale, turn, crop and group layers, with nine blend modes. Perspective and mesh handles bend a layer. Each layer has its own adjustments, effects and glitches: pick it under **Apply To**.
 - **Text:** any installed font or your own .ttf/.otf, with gradients, outlines, shadows, and arc or wave shapes.
 - **Retouch:** a clone brush. Ctrl+click to set the source, then paint.
 - **Effects:** bloom, halation, astigmatism, chromatic aberration, vignette, film grain, CCD noise, scanlines, posterize and downsample.
