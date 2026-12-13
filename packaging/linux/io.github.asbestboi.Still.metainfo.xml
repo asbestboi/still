@@ -35,19 +35,19 @@
   <screenshots>
     <screenshot type="default">
       <caption>Presets on a photo of a misty valley</caption>
-      <image>https://raw.githubusercontent.com/asbestboi/still/v0.7.3/assets/screenshots/presets.jpg</image>
+      <image>https://raw.githubusercontent.com/asbestboi/still/v0.7.4/assets/screenshots/presets.jpg</image>
     </screenshot>
     <screenshot>
       <caption>Light and colour adjustments</caption>
-      <image>https://raw.githubusercontent.com/asbestboi/still/v0.7.3/assets/screenshots/adjust.jpg</image>
+      <image>https://raw.githubusercontent.com/asbestboi/still/v0.7.4/assets/screenshots/adjust.jpg</image>
     </screenshot>
     <screenshot>
       <caption>A pixel sort glitch</caption>
-      <image>https://raw.githubusercontent.com/asbestboi/still/v0.7.3/assets/screenshots/glitch.jpg</image>
+      <image>https://raw.githubusercontent.com/asbestboi/still/v0.7.4/assets/screenshots/glitch.jpg</image>
     </screenshot>
     <screenshot>
       <caption>The photo browser</caption>
-      <image>https://raw.githubusercontent.com/asbestboi/still/v0.7.3/assets/screenshots/photos.jpg</image>
+      <image>https://raw.githubusercontent.com/asbestboi/still/v0.7.4/assets/screenshots/photos.jpg</image>
     </screenshot>
   </screenshots>
 
@@ -83,6 +83,11 @@
   </keywords>
 
   <releases>
+    <release version="0.7.4" date="2026-12-13">
+      <description>
+        <p>Each layer can have its own adjustments, effects and glitches: pick it under Apply To. The layer list is now the drawing order: a layer stacked above one that sits on top of the finished edit is drawn over it.</p>
+      </description>
+    </release>
     <release version="0.7.3" date="2026-12-09">
       <description>
         <p>Still is now under the GPL-3.0 license. Installs from Flatpak and Linux packages get their updates from the package manager.</p>
